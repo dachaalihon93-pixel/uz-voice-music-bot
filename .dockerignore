@@ -1,0 +1,7 @@
+node_modules
+bot.log
+music-cache
+sample_*.ogg
+settings.json
+proxy-cache.json
+*.log

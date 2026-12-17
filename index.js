@@ -1,0 +1,1625 @@
+import TelegramBot from 'node-telegram-bot-api';
+import https from 'node:https';
+import http from 'node:http';
+import fs from 'node:fs';
+
+// Loglarga vaqt qo'shamiz
+for (const k of ['log', 'error']) {
+  const orig = console[k].bind(console);
+  console[k] = (...a) => orig(new Date().toISOString().slice(11, 19), ...a);
+}
+import os from 'node:os';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const YTDLP = path.join(__dirname, 'bin', 'yt-dlp');
+
+const TOKEN = process.env.TELEGRAM_BOT_TOKEN;
+const ELEVEN_KEY = process.env.ELEVENLABS_API_KEY;
+const AZURE_KEY = process.env.AZURE_SPEECH_KEY;
+const AZURE_REGION = process.env.AZURE_SPEECH_REGION;
+const AZURE_VOICE = process.env.AZURE_SPEECH_VOICE || 'uz-UZ-SardorNeural';
+const VOICE_ID = process.env.ELEVENLABS_VOICE_ID || 'EXAVITQu4vr4xnSDxMaL';
+const MODEL_ID = process.env.ELEVENLABS_MODEL_ID || 'eleven_v4';
+const LANGUAGE_CODE = process.env.ELEVENLABS_LANGUAGE_CODE || 'uz';
+
+if (!TOKEN) { console.error('TELEGRAM_BOT_TOKEN yo\'q'); process.exit(1); }
+if (!AZURE_KEY && !ELEVEN_KEY) { console.error('AZURE_SPEECH_KEY yoki ELEVENLABS_API_KEY yo\'q'); process.exit(1); }
+
+const bot = new TelegramBot(TOKEN, { polling: false, request: { timeout: 120000 } });
+
+// ---------- Tugmalar ----------
+const BTN_TTS = '🎤 Matndan ovozga';
+const BTN_SETTINGS = '⚙️ Ovoz sozlamalari';
+
+const BTN_SPEED = '🎚 Ovoz tezligi';
+const BTN_GENDER = '🚻 Jinsi';
+const BTN_CHARACTER = '🎭 Harakter';
+const BTN_BACK = '⬅️ Ortga';
+
+const CHECK = '✅ ';
+
+const SPEEDS = [
+  { id: 'slow', label: '🐢 Sekin', speed: 0.85 },
+  { id: 'normal', label: '▶️ Odatiy', speed: 1.0 },
+  { id: 'fast', label: '⚡ Tez', speed: 1.15 },
+];
+
+const GENDERS = [
+  { id: 'male', label: '👦 O\'g\'il bola', voiceId: 'JBFqnCBsd6RMkjVDRZzb' },
+  { id: 'female', label: '👧 Qiz bola', voiceId: 'EXAVITQu4vr4xnSDxMaL' },
+];
+
+const CHARACTERS = [
+  { id: 'normal', label: 'Odatiy', tag: '' },
+  { id: 'soft', label: 'Yumshoq', tag: '[soft voice]' },
+  { id: 'kind', label: 'Judayam mehribon', tag: '[warm, loving voice]' },
+  { id: 'happy', label: 'Xursand', tag: '[happy]' },
+  { id: 'sad', label: 'Hafa bo\'lgan', tag: '[sad]' },
+  { id: 'angry', label: 'Jahli chiqqan', tag: '[angry]' },
+];
+
+const DEFAULTS = { speed: 'normal', gender: 'female', character: 'normal' };
+
+// ---------- Klaviaturalar ----------
+function kb(rows) {
+  return { reply_markup: { keyboard: rows, resize_keyboard: true } };
+}
+
+const mainKeyboard = kb([[{ text: BTN_TTS }], [{ text: BTN_SETTINGS }]]);
+
+const settingsKeyboard = kb([
+  [{ text: BTN_SPEED }, { text: BTN_GENDER }],
+  [{ text: BTN_CHARACTER }],
+  [{ text: BTN_BACK }],
+]);
+
+function mark(label, selected) {
+  return (selected ? CHECK : '') + label;
+}
+
+function optionsKeyboard(options, selectedId) {
+  const rows = options.map((o) => [{ text: mark(o.label, o.id === selectedId) }]);
+  rows.push([{ text: BTN_BACK }]);
+  return kb(rows);
+}
+
+function stripCheck(text) {
+  return text.startsWith(CHECK) ? text.slice(CHECK.length) : text;
+}
+
+// ---------- Holat ----------
+// chatId -> 'main' | 'tts' | 'menu' | 'speed' | 'gender' | 'character'
+const mode = new Map();
+// chatId -> { speed, gender, character }
+const settings = new Map();
+
+try {
+  if (fs.existsSync('settings.json')) {
+    const data = JSON.parse(fs.readFileSync('settings.json', 'utf8'));
+    for (const [k, v] of Object.entries(data)) settings.set(Number(k), { ...DEFAULTS, ...v });
+  }
+} catch (e) {
+  console.error('settings.json o\'qilmadi:', e.message);
+}
+
+function saveSettings() {
+  fs.writeFileSync('settings.json', JSON.stringify(Object.fromEntries(settings), null, 2));
+}
+
+function getSettings(chatId) {
+  if (!settings.has(chatId)) settings.set(chatId, { ...DEFAULTS });
+  return settings.get(chatId);
+}
+
+// ---------- Matnni tozalash ----------
+const IPA_FIXES = [
+  ['matnni', '/ˈmɑtni/'],
+  ['matnning', '/ˈmɑtnɪŋ/'],
+  ['matni', '/ˈmɑtni/'],
+  ['matn', '/ˈmɑtn/'],
+];
+
+const UZ_IPA_MAP = {
+  a: 'ɑ', b: 'b', d: 'd', e: 'e', f: 'f', g: 'ɡ', h: 'h', i: 'i',
+  j: 'dʒ', k: 'k', l: 'l', m: 'm', n: 'n', o: 'o', p: 'p', q: 'q',
+  r: 'r', s: 's', t: 't', u: 'u', v: 'v', x: 'χ', y: 'j', z: 'z',
+  'ʃ': 'ʃ', 'ʧ': 'ʧ', 'ŋ': 'ŋ', 'ʁ': 'ʁ',
+};
+
+// O'zbekcha so'zni IPA ga o'giradi. Oxiri "i" bilan tugagan ko'p bo'g'inli
+// so'zlarda urg'uni birinchi bo'g'inga qo'yadi (i haddan tashqari cho'zilmasin).
+function uzWordToIpa(word) {
+  const lower = word.toLowerCase().replace(/[ʻ‘’`´']/g, "'");
+  const vowelCount = (lower.match(/[aeiou]/g) || []).length;
+  const endsWithI = lower.endsWith('i') && !lower.endsWith('iy');
+
+  let s = lower
+    .replace(/o'/g, 'o')
+    .replace(/g'/g, 'ʁ')
+    .replace(/sh/g, 'ʃ')
+    .replace(/ch/g, 'ʧ')
+    .replace(/ng/g, 'ŋ');
+
+  let ipa = '';
+  for (const ch of s) ipa += UZ_IPA_MAP[ch] ?? ch;
+
+  if (endsWithI && vowelCount >= 2) {
+    ipa = 'ˈ' + ipa;
+  }
+  return `/${ipa}/`;
+}
+
+function applyPronunciationFixes(text) {
+  if (MODEL_ID !== 'eleven_v4' && MODEL_ID !== 'eleven_v4_turbo') return text;
+  let out = text;
+  for (const [word, ipa] of IPA_FIXES) {
+    const re = new RegExp(`(?<![\\p{L}])${word}(?![\\p{L}])`, 'giu');
+    out = out.replace(re, ipa);
+  }
+  // Oxiri "i" bilan tugagan o'zbekcha so'zlarga urg'uni to'g'ri qo'yish
+  out = out.replace(/(?<![\p{L}/ˈ])[\p{L}ʻ‘’'`´]+(?![\p{L}/])/gu, (tok) => {
+    const lower = tok.toLowerCase().replace(/[ʻ‘’`´']/g, "'");
+    if (!/^[a-z']+$/.test(lower)) return tok;
+    if (!lower.endsWith('i') || lower.endsWith('iy')) return tok;
+    if ((lower.match(/[aeiou]/g) || []).length < 2) return tok;
+    return uzWordToIpa(tok);
+  });
+  return out;
+}
+
+// ---------- TTS ----------
+async function azureTTS(text) {
+  const safe = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const ssml =
+    `<speak version='1.0' xml:lang='uz-UZ'>` +
+    `<voice name='${AZURE_VOICE}'>${safe}</voice></speak>`;
+  const res = await fetch(
+    `https://${AZURE_REGION}.tts.speech.microsoft.com/cognitiveservices/v1`,
+    {
+      method: 'POST',
+      headers: {
+        'Ocp-Apim-Subscription-Key': AZURE_KEY,
+        'Content-Type': 'application/ssml+xml',
+        'X-Microsoft-OutputFormat': 'ogg-48khz-16bit-mono-opus',
+      },
+      body: ssml,
+    }
+  );
+  if (!res.ok) {
+    const err = await res.text().catch(() => '');
+    throw new Error(`Azure TTS ${res.status}: ${err.slice(0, 200)}`);
+  }
+  return Buffer.from(await res.arrayBuffer());
+}
+
+async function elevenTTS(text, userSettings) {
+  const gender = GENDERS.find((g) => g.id === userSettings.gender) || GENDERS[1];
+  const speedOpt = SPEEDS.find((s) => s.id === userSettings.speed) || SPEEDS[1];
+  const charOpt = CHARACTERS.find((c) => c.id === userSettings.character) || CHARACTERS[0];
+  const voiceId = gender.voiceId || VOICE_ID;
+  const spokenText = (charOpt.tag ? charOpt.tag + ' ' : '') + applyPronunciationFixes(text);
+
+  const url = `https://api.elevenlabs.io/v1/text-to-speech/${voiceId}?output_format=opus_48000_128`;
+  const headers = {
+    'xi-api-key': ELEVEN_KEY,
+    'Content-Type': 'application/json',
+    Accept: 'audio/ogg',
+  };
+
+  const makeBody = (withLang) => JSON.stringify({
+    text: spokenText,
+    model_id: MODEL_ID,
+    voice_settings: { speed: speedOpt.speed },
+    ...(withLang && LANGUAGE_CODE ? { language_code: LANGUAGE_CODE } : {}),
+  });
+
+  let res = await fetch(url, { method: 'POST', headers, body: makeBody(true) });
+  // Model til kodini qo'llamasa yoki tezlikni qabul qilmasa, mos variant bilan qayta urinamiz
+  if (res.status === 400) {
+    const err = await res.text().catch(() => '');
+    if (/language_code/.test(err)) {
+      res = await fetch(url, { method: 'POST', headers, body: makeBody(false) });
+    } else if (/speed/i.test(err)) {
+      const noSpeed = JSON.stringify({ text: spokenText, model_id: MODEL_ID, ...(LANGUAGE_CODE ? { language_code: LANGUAGE_CODE } : {}) });
+      res = await fetch(url, { method: 'POST', headers, body: noSpeed });
+    } else {
+      throw new Error(`ElevenLabs ${res.status}: ${err.slice(0, 200)}`);
+    }
+  }
+  if (!res.ok) {
+    const err = await res.text().catch(() => '');
+    throw new Error(`ElevenLabs ${res.status}: ${err.slice(0, 200)}`);
+  }
+  return Buffer.from(await res.arrayBuffer());
+}
+
+async function textToSpeech(text, chatId) {
+  const userSettings = getSettings(chatId);
+  if (AZURE_KEY && AZURE_REGION) return azureTTS(text);
+  return elevenTTS(text, userSettings);
+}
+
+// ---------- Bo'limlarni ko'rsatish ----------
+function showSettingsMenu(chatId) {
+  mode.set(chatId, 'menu');
+  return bot.sendMessage(chatId, 'Ovozni sozlang.', settingsKeyboard);
+}
+
+function speedMenu(chatId) {
+  const s = getSettings(chatId);
+  return bot.sendMessage(chatId, 'Ovoz tezligini tanlang:', optionsKeyboard(SPEEDS, s.speed));
+}
+
+function characterMenu(chatId) {
+  const s = getSettings(chatId);
+  return bot.sendMessage(chatId, 'Harakterni tanlang:', optionsKeyboard(CHARACTERS, s.character));
+}
+
+function genderMenu(chatId) {
+  const s = getSettings(chatId);
+  return bot.sendMessage(chatId, 'Jinsni tanlang:', optionsKeyboard(GENDERS, s.gender));
+}
+
+// ---------- Instagram video yuklash ----------
+const IG_REGEX = /https?:\/\/(?:www\.|m\.)?(?:instagram\.com|instagr\.am)\/(?:[A-Za-z0-9_.]+\/)?(?:p|reel|reels|tv|share)\/[^\s]+/i;
+
+function igCodeFromUrl(u) {
+  if (/\/share\//i.test(u)) return null;
+  const m = u.match(/(?:instagram\.com|instagr\.am)\/(?:[A-Za-z0-9_.]+\/)?(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/i);
+  return m ? m[1] : null;
+}
+
+function writeCookieFile(cookie, file) {
+  const lines = ['# Netscape HTTP Cookie File'];
+  for (const part of cookie.split(';')) {
+    const [name, ...rest] = part.trim().split('=');
+    if (!name) continue;
+    lines.push(['.instagram.com', 'TRUE', '/', 'TRUE', '0', name, rest.join('=')].join('\t'));
+  }
+  fs.writeFileSync(file, lines.join('\n') + '\n');
+}
+
+function runYtDlp(url, outDir, cookie) {
+  const args = [
+    '--no-playlist',
+    '--no-warnings',
+    '--no-progress',
+    '-f', 'b[ext=mp4]/b',
+    '--max-filesize', '49M',
+    '-o', path.join(outDir, 'video.%(ext)s'),
+  ];
+  if (cookie) {
+    const cookieFile = path.join(outDir, 'cookies.txt');
+    writeCookieFile(cookie, cookieFile);
+    args.push('--cookies', cookieFile);
+  }
+  args.push(url);
+  return new Promise((resolve, reject) => {
+    execFile(
+      YTDLP,
+      args,
+      { timeout: 120000, maxBuffer: 10 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err) {
+          reject(new Error((stderr || stdout || err.message || '').trim().slice(-300)));
+          return;
+        }
+        resolve();
+      }
+    );
+  });
+}
+
+const IG_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+function cleanIgUrl(u) {
+  return u.replace(/\\+\//g, '/').replace(/\\+"/g, '"').replace(/\\u0026/gi, '&');
+}
+
+// Sahifa HTML idan barcha video va rasm havolalarini ajratib oladi
+function extractIgMedia(html) {
+  const text = cleanIgUrl(html);
+  const videos = [];
+  const images = [];
+  let m;
+  const vre = /"video_versions":\[\{[^{}]*?"url":"(https:[^"]+)"/g;
+  while ((m = vre.exec(text))) {
+    const u = cleanIgUrl(m[1]);
+    if (!videos.includes(u)) videos.push(u);
+  }
+  const ire = /"image_versions2":\{"candidates":\[\{[^{}]*?"url":"(https:[^"]+)"/g;
+  while ((m = ire.exec(text))) {
+    const u = cleanIgUrl(m[1]);
+    if (!images.includes(u)) images.push(u);
+  }
+  return { videos, images };
+}
+
+// Ochiq post sahifasidan video/rasm havolalarini oladi (~1-2 s)
+async function fetchIgMedia(code) {
+  const home = await fetch('https://www.instagram.com/', {
+    headers: {
+      'User-Agent': IG_UA,
+      Accept: 'text/html,application/xhtml+xml',
+      'Accept-Language': 'en-US,en;q=0.9',
+    },
+  });
+  await home.text();
+  const setCookies = home.headers.getSetCookie ? home.headers.getSetCookie() : [];
+  const cookie = setCookies.map((c) => c.split(';')[0]).join('; ');
+
+  const headers = {
+    'User-Agent': IG_UA,
+    Accept: 'text/html,application/xhtml+xml',
+    'Accept-Language': 'en-US,en;q=0.9',
+    Cookie: cookie,
+    'Sec-Fetch-Mode': 'navigate',
+    'Sec-Fetch-Dest': 'document',
+    'Sec-Fetch-Site': 'none',
+    'Upgrade-Insecure-Requests': '1',
+  };
+
+  const res = await fetch(`https://www.instagram.com/p/${code}/`, { headers });
+  if (!res.ok) throw new Error(`Instagram sahifa ${res.status}`);
+  const media = extractIgMedia(await res.text());
+
+  // Asosiy sahifada video bo'lmasa, embed sahifasidan urinamiz
+  if (!media.videos.length) {
+    try {
+      const er = await fetch(`https://www.instagram.com/p/${code}/embed/captioned/`, { headers });
+      if (er.ok) {
+        const et = cleanIgUrl(await er.text());
+        const vm = et.match(/"video_url":"(https:[^"]+)"/);
+        if (vm) media.videos.push(cleanIgUrl(vm[1]));
+      }
+    } catch (e) {
+      console.error('Embed urinish xato:', e.message);
+    }
+  }
+  return { media, cookie };
+}
+
+// share havolasini (/share/...) haqiqiy post havolasiga aylantiradi
+async function resolveShareUrl(url) {
+  const r = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': IG_UA } });
+  let code = igCodeFromUrl(r.url || '');
+  if (code) return code;
+  const html = await r.text().catch(() => '');
+  const m = html.match(/https?:\/\/(?:www\.)?instagram\.com\/(?:p|reel|reels|tv)\/[A-Za-z0-9_-]+/i);
+  if (m) return igCodeFromUrl(m[0]);
+  return null;
+}
+
+async function sendIgByUrl(chatId, vurl) {
+  const vres = await fetch(vurl, { headers: { 'User-Agent': IG_UA } });
+  if (!vres.ok) throw new Error(`Yuklash ${vres.status}`);
+  const buf = Buffer.from(await vres.arrayBuffer());
+  if (buf.length > 50 * 1024 * 1024) throw new Error('Video hajmi 50 MB dan katta');
+  if (buf.length < 1000) throw new Error('Fayl juda kichik');
+  return buf;
+}
+
+async function downloadInstagram(chatId, url) {
+  const wait = await bot.sendMessage(chatId, '⏳ Video yuklanmoqda...');
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ig-'));
+  try {
+    const code = igCodeFromUrl(url) || (await resolveShareUrl(url).catch((e) => {
+      console.error('Share havola ochilmadi:', e.message);
+      return null;
+    }));
+
+    let media = null;
+    let cookie = '';
+    if (code) {
+      try {
+        ({ media, cookie } = await fetchIgMedia(code));
+        console.log(`IG ${code}: ${media.videos.length} video, ${media.images.length} rasm`);
+      } catch (e) {
+        console.error('Tez usul ishlamadi, yt-dlp bilan urinamiz:', e.message);
+      }
+    }
+
+    let sent = false;
+    if (media && media.videos.length) {
+      await bot.deleteMessage(chatId, wait.message_id).catch(() => {});
+      const list = media.videos.slice(0, 10);
+      for (let i = 0; i < list.length; i++) {
+        try {
+          const buf = await sendIgByUrl(chatId, list[i]);
+          const filename = list.length > 1 ? `video-${i + 1}.mp4` : 'video.mp4';
+          const opts = i === list.length - 1 ? { reply_markup: mainKeyboard.reply_markup } : {};
+          await bot.sendVideo(chatId, buf, opts, { filename });
+          sent = true;
+        } catch (e) {
+          console.error('Video yuborish xato:', e.message);
+        }
+      }
+      if (sent) return;
+    }
+
+    if (media && media.images.length) {
+      await bot.deleteMessage(chatId, wait.message_id).catch(() => {});
+      const list = media.images.slice(0, 10);
+      for (const iurl of list) {
+        try {
+          const buf = await sendIgByUrl(chatId, iurl);
+          await bot.sendPhoto(chatId, buf);
+          sent = true;
+        } catch (e) {
+          console.error('Rasm yuborish xato:', e.message);
+        }
+      }
+      if (sent) return;
+    }
+
+    // Zaxira usul: yt-dlp (kuki bilan)
+    let fullPath = null;
+    let file = 'video.mp4';
+    await runYtDlp(url, outDir, cookie);
+    const files = fs.readdirSync(outDir).filter((f) => !f.endsWith('.part') && f.startsWith('video.'));
+    file = files[0];
+    if (!file) throw new Error('Fayl topilmadi');
+    fullPath = path.join(outDir, file);
+    const stat = fs.statSync(fullPath);
+    if (stat.size > 50 * 1024 * 1024) {
+      throw new Error('Video hajmi 50 MB dan katta');
+    }
+
+    await bot.deleteMessage(chatId, wait.message_id).catch(() => {});
+    const isVideo = /\.(mp4|mov|webm|mkv)$/i.test(file);
+    if (isVideo) {
+      await bot.sendVideo(chatId, fs.createReadStream(fullPath), { reply_markup: mainKeyboard.reply_markup }, { filename: file });
+    } else {
+      await bot.sendDocument(chatId, fs.createReadStream(fullPath), { reply_markup: mainKeyboard.reply_markup }, { filename: file });
+    }
+  } catch (e) {
+    console.error('Instagram xato:', e.message);
+    const reason = /max-filesize|larger than|50 MB/i.test(e.message)
+      ? 'Video hajmi juda katta (50 MB dan oshadi).'
+      : 'Videoni yuklab bo\'lmadi. Link ochiq (public) ekanini tekshiring yoki keyinroq qayta urinib ko\'ring.';
+    await bot.editMessageText(reason, {
+      chat_id: chatId,
+      message_id: wait.message_id,
+    }).catch(() => {});
+  } finally {
+    fs.rm(outDir, { recursive: true, force: true }, () => {});
+  }
+}
+
+// ---------- Musiqa qidirish (SoundCloud) ----------
+const MUSIC_PAGE_SIZE = 10;
+const MAX_SEARCHES = 100;
+const searches = new Map(); // id -> { chatId, query, items }
+let searchSeq = 0;
+
+function formatDuration(sec) {
+  sec = Math.round(Number(sec) || 0);
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  const mm = h ? String(m).padStart(2, '0') : String(m);
+  return `${h ? h + ':' : ''}${mm}:${String(s).padStart(2, '0')}`;
+}
+
+const WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+const STOP_WORDS = new Set([
+  'official', 'music', 'video', 'audio', 'lyrics', 'lyric', 'remix', 'version', 'mood', 'clip',
+  'hd', '4k', 'ft', 'feat', 'featuring', 'the', 'a', 'an', 'and', 'of', 'in', 'on', 'to', 'for',
+  'by', 'x', 'with', 'vs', 'premiere', 'visualizer', 'karaoke', 'live',
+]);
+
+function normText(s) {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/[’'`´]/g, '')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
+function textTokens(s) {
+  return normText(s).split(' ').filter((w) => w && !STOP_WORDS.has(w));
+}
+
+function decodeEntities(s) {
+  return String(s || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&#39;|&#x27;|&apos;/g, "'")
+    .replace(/&quot;|&#34;/g, '"')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)));
+}
+
+// Natija nomi so'rov so'zlariga qanchalik mos kelishini baholaydi
+function titleScore(item, wantTokens) {
+  const hay = ' ' + normText(`${item.title || ''} ${item.uploader || ''}`) + ' ';
+  let score = 0;
+  for (const t of wantTokens) {
+    if (!t) continue;
+    if (hay.includes(' ' + t + ' ')) score += 2;
+    else if (hay.includes(t)) score += 1;
+  }
+  return score;
+}
+
+// "Doxxim - Nafs (Official Music Video)" -> "Doxxim - Nafs"
+function cleanSongQuery(title) {
+  let t = String(title || '').replace(/[\(\[\{][^\)\]\}]*[\)\]\}]/g, ' ');
+  t = t.replace(/\b(official|music|video|audio|lyrics?|remix|mood|version|hd|4k|visualizer|premiere|karaoke)\b/gi, ' ');
+  t = t.replace(/[|/\\–—]+/g, ' ');
+  return t.replace(/\s+/g, ' ').trim();
+}
+
+// ---------- YouTube qidiruv ----------
+function searchYouTube(query, limit = 30) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      YTDLP,
+      ['--flat-playlist', '--dump-json', '--no-warnings', `ytsearch${limit}:${query}`],
+      { timeout: 45000, maxBuffer: 64 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err && !stdout) {
+          reject(new Error((stderr || err.message || '').trim().slice(-300)));
+          return;
+        }
+        const items = [];
+        for (const line of String(stdout || '').split('\n')) {
+          if (!line.trim()) continue;
+          try {
+            const j = JSON.parse(line);
+            if (j.id && j.title) {
+              items.push({
+                id: j.id,
+                title: j.title,
+                duration: j.duration || 0,
+                url: `https://www.youtube.com/watch?v=${j.id}`,
+                uploader: j.channel || j.uploader || '',
+                source: 'youtube',
+              });
+            }
+          } catch {}
+        }
+        resolve(items);
+      }
+    );
+  });
+}
+
+// ---------- Proxy puli (YouTube bloklagan IP uchun) ----------
+const PROXY_CACHE_FILE = path.join(__dirname, 'proxy-cache.json');
+const PROXY_TEST_VIDEO = 'alTm2bKSPtQ';
+const PROXY_CACHE_TTL = 5 * 60 * 1000; // 5 daqiqa
+const PROXY_FRESH_MS = 60 * 1000; // 60 soniyadan yangi proxy ishonchli hisoblanadi
+
+const proxyPool = {
+  working: [], // { proxy, ts, ms } - tezlik bo'yicha saralangan
+  loaded: false,
+  candidates: [],
+  cursor: 0,
+  lastListsFetch: 0,
+  directBlocked: true, // YouTube server IP'ini bloklagan
+};
+
+function loadProxyCache() {
+  if (proxyPool.loaded) return;
+  proxyPool.loaded = true;
+  try {
+    const arr = JSON.parse(fs.readFileSync(PROXY_CACHE_FILE, 'utf8'));
+    const now = Date.now();
+    if (Array.isArray(arr)) {
+      proxyPool.working = arr
+        .filter((x) => x && typeof x.proxy === 'string' && now - (x.ts || 0) < PROXY_CACHE_TTL)
+        .map((x) => ({ proxy: x.proxy, ts: x.ts || 0, ms: x.ms || 9999 }))
+        .sort((a, b) => a.ms - b.ms);
+    }
+  } catch {}
+}
+
+function saveProxyCache() {
+  try {
+    const now = Date.now();
+    fs.writeFileSync(
+      PROXY_CACHE_FILE,
+      JSON.stringify(proxyPool.working.map((w) => ({ proxy: w.proxy, ts: w.ts || now, ms: w.ms || 0 })))
+    );
+  } catch {}
+}
+
+// Ro'yxatni bir vaqtda ko'pi bilan `limit` ta ish bilan qayta ishlaydi
+async function mapLimit(list, limit, fn) {
+  const out = new Array(list.length);
+  let i = 0;
+  const workers = Array.from({ length: Math.min(limit, list.length) }, async () => {
+    while (i < list.length) {
+      const idx = i++;
+      out[idx] = await fn(list[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
+// Ishlaydigan proxyni tekshiradi, javob vaqtini (ms) qaytaradi, ishlamasa 0
+function testProxy(proxy) {
+  return new Promise((resolve) => {
+    const out = path.join(os.tmpdir(), `pxt-${process.pid}-${Math.random().toString(36).slice(2)}.html`);
+    const start = Date.now();
+    execFile(
+      'curl',
+      ['-s', '--proxy', proxy, '--max-time', '5', '-A', WEB_UA, '-o', out, `https://www.youtube.com/watch?v=${PROXY_TEST_VIDEO}`],
+      { timeout: 7000 },
+      () => {
+        let ok = false;
+        try {
+          const txt = fs.readFileSync(out, 'utf8');
+          ok = txt.includes('adaptiveFormats') && txt.includes('"playabilityStatus":{"status":"OK"');
+        } catch {}
+        fs.rm(out, { force: true }, () => {});
+        resolve(ok ? Date.now() - start : 0);
+      }
+    );
+  });
+}
+
+// Proxy haqiqatan YouTube audio faylini yuklab bera olishini tekshiradi (kichik bo'lak yuklab ko'radi), ms qaytaradi
+function testProxyDownload(proxy) {
+  return new Promise((resolve) => {
+    const binFile = path.join(os.tmpdir(), `pxb-${process.pid}-${Math.random().toString(36).slice(2)}.bin`);
+    const args = [
+      '--no-playlist',
+      '--no-warnings',
+      '-f', '140/bestaudio[ext=m4a]/bestaudio',
+      '-g',
+      '--socket-timeout', '6',
+      '--retries', '1',
+      '--proxy', proxy,
+      `https://www.youtube.com/watch?v=${PROXY_TEST_VIDEO}`,
+    ];
+    execFile(YTDLP, args, { timeout: 14000, maxBuffer: 1024 * 1024 }, (err, stdout) => {
+      const u = String(stdout || '')
+        .split('\n')
+        .map((s) => s.trim())
+        .find((s) => /^https?:\/\//.test(s));
+      if (!u) {
+        fs.rm(binFile, { force: true }, () => {});
+        resolve(0);
+        return;
+      }
+      const start = Date.now();
+      execFile(
+        'curl',
+        ['-s', '--proxy', proxy, '--max-time', '10', '-r', '0-262143', '-o', binFile, '-w', '%{http_code} %{size_download}', u],
+        { timeout: 12000 },
+        (e2, out2) => {
+          let ok = false;
+          try {
+            const [code, size] = String(out2 || '').trim().split(/\s+/).map(Number);
+            ok = (code === 206 || code === 200) && size > 200000;
+          } catch {}
+          fs.rm(binFile, { force: true }, () => {});
+          resolve(ok ? Date.now() - start : 0);
+        }
+      );
+    });
+  });
+}
+
+async function fetchProxyCandidates() {
+  const lists = [
+    'https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=http&proxy_format=protocolipport&format=text&timeout=3000',
+    'https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt',
+    'https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt',
+    'https://www.proxy-list.download/api/v1/get?type=http',
+    'https://proxylist.geonode.com/api/proxy-list?limit=100&page=1&sort_by=lastChecked&sort_type=desc&protocols=http%2Chttps',
+    'https://proxylist.geonode.com/api/proxy-list?limit=100&page=2&sort_by=lastChecked&sort_type=desc&protocols=http%2Chttps',
+    'https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt',
+    'https://openproxylist.xyz/http.txt',
+    'https://api.proxyscrape.com/v2/?request=getproxies&protocol=http&timeout=5000&country=all&simplified=true',
+  ];
+  const cand = new Set();
+  const addHostPort = (s) => {
+    const t = String(s || '').trim();
+    if (/^\d{1,3}(\.\d{1,3}){3}:\d+$/.test(t)) cand.add('http://' + t);
+    else if (/^https?:\/\/\d{1,3}(\.\d{1,3}){3}:\d+$/.test(t)) cand.add(t);
+  };
+  await Promise.all(
+    lists.map(async (u) => {
+      try {
+        const r = await fetch(u, { signal: AbortSignal.timeout(10000) });
+        const t = await r.text();
+        if (t.trim().startsWith('[') || t.trim().startsWith('{')) {
+          try {
+            const j = JSON.parse(t);
+            const rows = Array.isArray(j) ? j : Array.isArray(j.data) ? j.data : [];
+            for (const row of rows) {
+              const px = row.proxy || (row.ip && row.port ? `${row.ip}:${row.port}` : null);
+              if (px) addHostPort(px);
+            }
+            return;
+          } catch {}
+        }
+        for (const rawLine of t.split(/\r?\n/)) {
+          addHostPort(rawLine);
+          const first = rawLine.split('|')[0];
+          if (first !== rawLine) addHostPort(first);
+        }
+      } catch {}
+    })
+  );
+  const arr = [...cand];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+// Fonda doim ishlaydi: eski proxylarni tekshiradi, yangilarini topadi va tezligi bo'yicha saralaydi
+async function proxyKeeperLoop() {
+  for (;;) {
+    try {
+      const now = Date.now();
+      if (!proxyPool.candidates.length || now - proxyPool.lastListsFetch > 10 * 60 * 1000 || proxyPool.cursor >= proxyPool.candidates.length) {
+        const list = await fetchProxyCandidates();
+        if (list.length) {
+          proxyPool.candidates = list;
+          proxyPool.cursor = 0;
+        }
+        proxyPool.lastListsFetch = now;
+      }
+      // Avval eski ishlaydigan proxylarni qayta tekshiramiz, keyin yangi nomzodlarni
+      const queue = proxyPool.working.filter((w) => now - w.ts > 15000).map((w) => w.proxy);
+      const inQueue = new Set(queue);
+      while (queue.length < 8 && proxyPool.cursor < proxyPool.candidates.length) {
+        const c = proxyPool.candidates[proxyPool.cursor++];
+        if (inQueue.has(c)) continue;
+        if (proxyPool.working.some((w) => w.proxy === c && now - w.ts <= 15000)) continue;
+        inQueue.add(c);
+        queue.push(c);
+      }
+      if (!queue.length) {
+        await new Promise((r) => setTimeout(r, 500));
+        continue;
+      }
+      // Ishlab turgan proxylarni to'g'ridan-to'g'ri yuklab ko'rish bilan tekshiramiz,
+      // yangi nomzodlarni avval sahifa orqali, keyin yuklab ko'rish orqali tekshiramiz
+      const workingNow = new Set(proxyPool.working.map((w) => w.proxy));
+      const pageCands = queue.filter((px) => !workingNow.has(px));
+      const knownOnes = queue.filter((px) => workingNow.has(px));
+      const [pageRes, knownRes] = await Promise.all([
+        mapLimit(pageCands, 4, async (px) => ({ px, ms: await testProxy(px) })),
+        mapLimit(knownOnes, 2, async (px) => ({ px, ms: await testProxyDownload(px) })),
+      ]);
+      const okMap = new Map();
+      for (const r of pageRes) if (r.ms > 0) okMap.set(r.px, r.ms);
+      // Sahifa testidan o'tgan nomzodlarni haqiqiy yuklash bilan tasdiqlaymiz
+      const candOk = [...okMap.keys()];
+      const candDl = await mapLimit(candOk, 2, async (px) => ({ px, ms: await testProxyDownload(px) }));
+      okMap.clear();
+      for (const r of knownRes) if (r.ms > 0) okMap.set(r.px, r.ms);
+      for (const r of candDl) if (r.ms > 0) okMap.set(r.px, r.ms);
+      const testedNow = Date.now();
+      const kept = proxyPool.working
+        .filter((w) => {
+          if (!inQueue.has(w.proxy)) return true;
+          return okMap.has(w.proxy);
+        })
+        .map((w) => (okMap.has(w.proxy) ? { proxy: w.proxy, ts: testedNow, ms: okMap.get(w.proxy) } : w));
+      for (const [px, ms] of okMap) {
+        if (!kept.some((w) => w.proxy === px)) kept.push({ proxy: px, ts: testedNow, ms });
+      }
+      kept.sort((a, b) => a.ms - b.ms);
+      const before = JSON.stringify(proxyPool.working.map((w) => w.proxy));
+      proxyPool.working = kept.slice(0, 12);
+      const after = JSON.stringify(proxyPool.working.map((w) => w.proxy));
+      if (okMap.size > 0 || before !== after) saveProxyCache();
+      if (okMap.size > 0) {
+        console.log('Proxy yangilandi:', proxyPool.working.length, 'ta ishlaydi, eng tez:', proxyPool.working[0].ms + 'ms');
+      }
+      if (okMap.size === 0 && before !== after) {
+        console.log('Proxy tekshiruvdan o\'tmadi, qoldi:', proxyPool.working.length);
+      }
+    } catch (e) {
+      console.error('Proxy keeper xato:', e.message);
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  }
+}
+
+// Yangi proxylarni qaytaradi; hozir bo'lmasa, fon qidiruvi topgunicha kutadi
+async function ensureFreshProxies(min = 1, waitMs = 12000) {
+  loadProxyCache();
+  const fresh = () => proxyPool.working.filter((w) => Date.now() - w.ts < PROXY_FRESH_MS).map((w) => w.proxy);
+  if (fresh().length >= min) return fresh();
+  const start = Date.now();
+  while (Date.now() - start < waitMs) {
+    await new Promise((r) => setTimeout(r, 300));
+    if (fresh().length >= min) return fresh();
+  }
+  return fresh();
+}
+
+function markProxyFailed(proxy) {
+  proxyPool.working = proxyPool.working.filter((w) => w.proxy !== proxy);
+  saveProxyCache();
+}
+
+function runYtDlpDownload(url, destPattern, proxy, timeoutMs) {
+  const args = [
+    '--no-playlist',
+    '--no-warnings',
+    '--no-progress',
+    '--socket-timeout', '8',
+    '--retries', '1',
+    '-f', 'bestaudio[ext=m4a]/bestaudio/best',
+    '--max-filesize', '49M',
+    ...(proxy ? ['--proxy', proxy] : []),
+    '-o', destPattern,
+    url,
+  ];
+  let child;
+  const promise = new Promise((resolve) => {
+    child = execFile(YTDLP, args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) {
+        resolve({ ok: false, err: `${stderr || ''} ${stdout || ''} ${err.message || ''}`.trim().slice(-400) });
+      } else {
+        resolve({ ok: true });
+      }
+    });
+  });
+  promise.child = child;
+  return promise;
+}
+
+function findAudioFile(dir) {
+  try {
+    const files = fs.readdirSync(dir).filter((f) => !f.endsWith('.part') && f.startsWith('audio.'));
+    return files[0] ? path.join(dir, files[0]) : null;
+  } catch {
+    return null;
+  }
+}
+
+// Tez usul: samplecut.app bepul API orqali to'g'ridan-to'g'ri MP3 yuklab olish (proxysiz, ~3-5 soniya)
+async function downloadSamplecutOnce(videoUrl, outDir, timeoutMs) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    const res = await fetch('https://api.samplecut.app/v1/downloads', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: videoUrl, format: 'mp3' }),
+      signal: ac.signal,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const j = await res.json();
+    if (!j || !j.download_url) throw new Error('havola yo\'q');
+    const dl = await fetch(j.download_url, { signal: ac.signal });
+    if (!dl.ok) throw new Error(`fayl HTTP ${dl.status}`);
+    const buf = Buffer.from(await dl.arrayBuffer());
+    if (buf.length < 10000) throw new Error('fayl bo\'sh');
+    if (buf.length > 50 * 1024 * 1024) throw new Error('Musiqa hajmi 50 MB dan katta');
+    const file = path.join(outDir, 'audio.mp3');
+    fs.writeFileSync(file, buf);
+    return file;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Vaqtinchalik xatolarda (tarmoq uzilishi, 5xx) bir marta qayta urinadi
+async function downloadSamplecut(videoUrl, outDir) {
+  try {
+    return await downloadSamplecutOnce(videoUrl, outDir, 40000);
+  } catch (e) {
+    if (/HTTP 4(?!29)\d\d/.test(e.message || '')) throw e; // 4xx (429 dan tashqari) — qayta urinish foydasiz
+    await new Promise((r) => setTimeout(r, 800));
+    return await downloadSamplecutOnce(videoUrl, outDir, 40000);
+  }
+}
+
+// YouTube'dan audio yuklab olish: avval tez API, keyin proylar orqali
+async function downloadYouTubeAudio(videoUrl, outDir) {
+  try {
+    const fast = await downloadSamplecut(videoUrl, outDir);
+    if (fast) {
+      console.log('YouTube yuklandi (tez usul)');
+      return fast;
+    }
+  } catch (e) {
+    console.error('Tez usul ishlamadi:', e.message);
+  }
+  if (proxyPool.directBlocked === undefined) proxyPool.directBlocked = true;
+  const directDir = path.join(outDir, 'direct');
+  fs.mkdirSync(directDir, { recursive: true });
+
+  if (!proxyPool.directBlocked) {
+    const res = await runYtDlpDownload(videoUrl, path.join(directDir, 'audio.%(ext)s'), null, 25000);
+    const f = res.ok ? findAudioFile(directDir) : null;
+    if (f) return f;
+    if (/not a bot|Sign in to confirm/i.test(res.err || '')) {
+      proxyPool.directBlocked = true;
+      console.log('YouTube to\'g\'ridan-to\'g\'ri bloklangan, proxy ishlatamiz');
+    }
+  }
+
+  const deadline = Date.now() + 35000;
+  while (Date.now() < deadline) {
+      const proxies = (await ensureFreshProxies(1, 8000)).slice(0, 6);
+      if (!proxies.length) continue;
+      const attempts = [];
+      proxies.forEach((proxy, i) => {
+        const dir = path.join(outDir, `p${Date.now()}_${i}`);
+        fs.mkdirSync(dir, { recursive: true });
+        const p = runYtDlpDownload(videoUrl, path.join(dir, 'audio.%(ext)s'), proxy, 20000);
+        p.catch(() => {});
+        attempts.push({ proxy, p, dir });
+      });
+      let winner;
+      try {
+        winner = await Promise.any(
+          attempts.map((a) =>
+            a.p.then((res) => {
+              const f = res.ok ? findAudioFile(a.dir) : null;
+              if (!f) throw Object.assign(new Error('fail'), { err: res.err });
+              return { ...a, file: f };
+            })
+          )
+        );
+      } catch {}
+      if (winner) {
+        for (const a of attempts) {
+          if (a !== winner) {
+            try { a.p.child && a.p.child.kill('SIGKILL'); } catch {}
+          }
+        }
+        console.log('YouTube yuklandi, proxy:', winner.proxy);
+        return winner.file;
+      }
+      const results = await Promise.allSettled(attempts.map((a) => a.p));
+      results.forEach((r, i) => {
+        const reason = r.status === 'fulfilled' ? r.value.err : r.reason && r.reason.message;
+        console.error('Proxy ishlamadi:', attempts[i].proxy, String(reason || '').replace(/\s+/g, ' ').slice(-160));
+        markProxyFailed(attempts[i].proxy);
+      });
+  }
+  throw new Error('YouTube yuklab bo\'lmadi');
+}
+
+// YouTube qidiruvidan qo'shiq nomlarini oladi (faqat nom ma'lumoti, yuklash uchun emas)
+function youtubeTitles(query) {
+  return new Promise((resolve) => {
+    execFile(
+      YTDLP,
+      ['--flat-playlist', '--dump-json', '--no-warnings', `ytsearch8:${query}`],
+      { timeout: 30000, maxBuffer: 32 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err && !stdout) { resolve([]); return; }
+        const out = [];
+        for (const line of String(stdout || '').split('\n')) {
+          if (!line.trim()) continue;
+          try {
+            const j = JSON.parse(line);
+            if (j.title) out.push({ title: j.title, duration: j.duration || 0 });
+          } catch {}
+        }
+        resolve(out);
+      }
+    );
+  });
+}
+
+// Qo'shiq matni (bir nechta so'z) bo'yicha qo'shiq nomi va ijrochisini topadi
+async function lyricsSongHits(query) {
+  try {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 12000);
+    const res = await fetch('https://songsear.ch/q/' + encodeURIComponent(query), {
+      headers: { 'User-Agent': WEB_UA },
+      signal: ac.signal,
+    });
+    clearTimeout(timer);
+    if (!res.ok) return [];
+    const html = await res.text();
+    // Faqat aniq mos kelgan natijalarni olamiz (fuzzy mosliklar noto'g'ri qo'shiq chiqaradi)
+    if (/Nothing could be found with that exact search/i.test(html)) return [];
+    const out = [];
+    const re = /<div class="result[^"]*">[\s\S]*?<h2[^>]*>\s*<a[^>]*>([\s\S]*?)<\/a>[\s\S]*?<h3>[\s\S]*?<b>([\s\S]*?)<\/b>/g;
+    let m;
+    while ((m = re.exec(html)) && out.length < 5) {
+      const title = decodeEntities(m[1].replace(/<[^>]+>/g, '')).trim();
+      const artist = decodeEntities(m[2].replace(/<[^>]+>/g, '')).trim();
+      if (title && artist) out.push({ title, artist });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function searchSoundCloud(query, limit = 30) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      YTDLP,
+      ['--flat-playlist', '--dump-json', '--no-warnings', `scsearch${limit}:${query}`],
+      { timeout: 60000, maxBuffer: 64 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err && !stdout) {
+          reject(new Error((stderr || err.message || '').trim().slice(-300)));
+          return;
+        }
+        const items = [];
+        for (const line of String(stdout || '').split('\n')) {
+          if (!line.trim()) continue;
+          try {
+            const j = JSON.parse(line);
+            if (j.id && j.title && j.webpage_url) {
+              items.push({
+                title: j.title,
+                duration: j.duration || 0,
+                url: j.webpage_url,
+                uploader: j.uploader || '',
+              });
+            }
+          } catch {}
+        }
+        resolve(items);
+      }
+    );
+  });
+}
+
+function musicPage(id, page) {
+  const s = searches.get(id);
+  if (!s) return null;
+  const totalPages = Math.max(1, Math.ceil(s.items.length / MUSIC_PAGE_SIZE));
+  page = Math.max(0, Math.min(page, totalPages - 1));
+  s.page = page;
+  const start = page * MUSIC_PAGE_SIZE;
+  const slice = s.items.slice(start, start + MUSIC_PAGE_SIZE);
+  const lines = slice.map((it, k) => `${start + k + 1}. ${it.title} — ${formatDuration(it.duration)}`);
+  const text = `🔍 ${s.query}\n` + lines.join('\n');
+  const rows = [];
+  for (let i = 0; i < slice.length; i += 5) {
+    rows.push(
+      slice.slice(i, i + 5).map((it, j) => ({
+        text: String(start + i + j + 1),
+        callback_data: `ms:${id}:${start + i + j}`,
+      }))
+    );
+  }
+  rows.push([
+    { text: '⬅️', callback_data: `mp:${id}:${page - 1}` },
+    { text: '❌', callback_data: `mx:${id}` },
+    { text: '➡️', callback_data: `mp:${id}:${page + 1}` },
+  ]);
+  return { text, reply_markup: { inline_keyboard: rows }, totalPages };
+}
+
+async function collectMusic(query) {
+  const words = query.split(/\s+/).filter(Boolean);
+  const wantTokens = textTokens(query);
+  const directPromise = searchYouTube(query, 30).catch((e) => {
+    console.error('YouTube qidiruv xato:', e.message);
+    return [];
+  });
+  // 4 va undan ko'p so'z bo'lsa, qo'shiq matni (lyrics) sifatida ham izlaymiz
+  const lyricsPromise = words.length >= 4 ? lyricsSongHits(query) : Promise.resolve([]);
+  const [direct, lyricHits] = await Promise.all([directPromise, lyricsPromise]);
+
+  const items = direct.slice();
+
+  // Qo'shiq matni orqali topilgan nomlarni YouTube'dan izlaymiz
+  if (lyricHits.length) {
+    const queries = lyricHits.slice(0, 3).map((h) => `${h.artist} ${h.title}`);
+    const found = await Promise.all(queries.map((q) => searchYouTube(q, 5).catch(() => [])));
+    for (let i = 0; i < found.length; i++) {
+      const cTokens = textTokens(queries[i]);
+      for (const it of found[i]) {
+        items.push({ ...it, _match: titleScore(it, cTokens) });
+      }
+    }
+  }
+
+  // Natija kam bo'lsa, qisqaroq so'rov bilan urinamiz
+  if (items.length < 3 && words.length > 2) {
+    const short = words.slice(0, 2).join(' ');
+    const alt = await searchYouTube(short, 10).catch(() => []);
+    items.push(...alt);
+  }
+
+  // Dublikatlarni olib tashlaymiz (video id bo'yicha)
+  const seen = new Set();
+  const merged = [];
+  for (const it of items) {
+    if (!it.id || seen.has(it.id)) continue;
+    seen.add(it.id);
+    merged.push(it);
+  }
+
+  // So'rovga mos keladiganlarini yuqoriga chiqaramiz
+  const scored = merged.map((it, i) => {
+    let score = titleScore(it, wantTokens) * 10 + (it._match || 0) * 14;
+    const tNorm = normText(it.title);
+    if (tNorm.includes(normText(query)) && normText(query).length > 2) score += 15;
+    score -= i * 0.01;
+    return { it, score };
+  });
+  scored.sort((a, b) => b.score - a.score);
+  return scored.map((x) => x.it).slice(0, MAX_RESULTS);
+}
+
+const MAX_RESULTS = 30;
+
+async function musicSearch(chatId, query) {
+  const wait = await bot.sendMessage(chatId, `🔍 ${query} qidirilmoqda...`);
+  try {
+    const items = await collectMusic(query);
+    if (!items.length) {
+      await bot.editMessageText('Hech narsa topilmadi. Boshqa nom bilan yozib ko\'ring.', {
+        chat_id: chatId,
+        message_id: wait.message_id,
+      }).catch(() => {});
+      return;
+    }
+    const id = String(++searchSeq);
+    searches.set(id, { chatId, query, items });
+    if (searches.size > MAX_SEARCHES) {
+      searches.delete(searches.keys().next().value);
+    }
+    const p = musicPage(id, 0);
+    await bot.editMessageText(p.text, {
+      chat_id: chatId,
+      message_id: wait.message_id,
+      reply_markup: p.reply_markup,
+    }).catch(() => {});
+    // Ro'yxat chiqishi bilan eng yuqoridagi qo'shiqlarni fonda oldindan yuklab qo'yamiz
+    prefetchItems(items.slice(0, 2));
+  } catch (e) {
+    console.error('Musiqa qidiruv xato:', e.message);
+    await bot.editMessageText('Qidiruvda xatolik yuz berdi. Keyinroq qayta urinib ko\'ring.', {
+      chat_id: chatId,
+      message_id: wait.message_id,
+    }).catch(() => {});
+  }
+}
+
+const AUDIO_CACHE_DIR = path.join(__dirname, 'music-cache');
+const AUDIO_CACHE_MAX_FILES = 400;
+
+function cachePathFor(item) {
+  if (!item || !item.id || !/^[A-Za-z0-9_-]{6,}$/.test(item.id)) return null;
+  for (const ext of ['m4a', 'mp3', 'webm', 'opus', 'ogg']) {
+    const p = path.join(AUDIO_CACHE_DIR, `${item.id}.${ext}`);
+    try {
+      if (fs.existsSync(p)) return p;
+    } catch {}
+  }
+  return null;
+}
+
+function saveToCache(item, src) {
+  if (!item || !item.id || !/^[A-Za-z0-9_-]{6,}$/.test(item.id)) return;
+  try {
+    fs.mkdirSync(AUDIO_CACHE_DIR, { recursive: true });
+    const ext = path.extname(src).slice(1).toLowerCase() || 'm4a';
+    const dest = path.join(AUDIO_CACHE_DIR, `${item.id}.${ext}`);
+    if (!fs.existsSync(dest)) fs.copyFileSync(src, dest);
+    const files = fs.readdirSync(AUDIO_CACHE_DIR).map((f) => {
+      const fp = path.join(AUDIO_CACHE_DIR, f);
+      try { return { fp, t: fs.statSync(fp).mtimeMs }; } catch { return null; }
+    }).filter(Boolean);
+    if (files.length > AUDIO_CACHE_MAX_FILES) {
+      files.sort((a, b) => a.t - b.t);
+      for (const f of files.slice(0, files.length - AUDIO_CACHE_MAX_FILES)) fs.rm(f.fp, { force: true }, () => {});
+    }
+  } catch {}
+}
+
+const audioInflight = new Map();
+
+// Audio faylni qaytaradi: keshda bo'lsa darhol, bo'lmasa yuklaydi (bir xil qo'shiq ikki marta yuklanmaydi)
+async function ensureAudio(item) {
+  const cached = cachePathFor(item);
+  if (cached) return cached;
+  const key = item.id && /^[A-Za-z0-9_-]{6,}$/.test(item.id) ? item.id : item.url;
+  if (audioInflight.has(key)) return audioInflight.get(key);
+  const p = (async () => {
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mus-'));
+    try {
+      let fullPath = null;
+      if (item.id || /youtube\.com|youtu\.be/i.test(item.url || '')) {
+        try {
+          fullPath = await downloadYouTubeAudio(item.url, outDir);
+        } catch (e) {
+          console.error('YouTube yuklash xato:', e.message);
+        }
+      }
+      // Zaxira usul: SoundCloud'dan xuddi shu qo'shiqni izlab yuklash
+      if (!fullPath) {
+        const scItems = await searchSoundCloud(cleanSongQuery(item.title) || item.title, 5).catch(() => []);
+        const want = textTokens(item.title);
+        const best = scItems
+          .map((x) => ({ x, s: titleScore(x, want) }))
+          .sort((a, b) => b.s - a.s)[0];
+        if (best && best.s > 0) {
+          const scDir = path.join(outDir, 'sc');
+          fs.mkdirSync(scDir, { recursive: true });
+          const res = await runYtDlpDownload(best.x.url, path.join(scDir, 'audio.%(ext)s'), null, 45000);
+          if (res.ok) fullPath = findAudioFile(scDir);
+        }
+      }
+      if (!fullPath) throw new Error('yuklab bo\'lmadi');
+      const stat = fs.statSync(fullPath);
+      if (stat.size > 50 * 1024 * 1024) throw new Error('Musiqa hajmi 50 MB dan katta');
+      saveToCache(item, fullPath);
+      return cachePathFor(item) || fullPath;
+    } finally {
+      fs.rm(outDir, { recursive: true, force: true }, () => {});
+    }
+  })();
+  audioInflight.set(key, p);
+  try {
+    return await p;
+  } finally {
+    audioInflight.delete(key);
+  }
+}
+
+function prefetchItems(items) {
+  // Faqat eng yuqoridagi 1 ta qo'shiqni oldindan yuklaymiz (API limitini tejash uchun)
+  (async () => {
+    for (const it of (items || []).slice(0, 1)) {
+      if (!it || !it.id) continue;
+      if (cachePathFor(it)) continue;
+      try {
+        await ensureAudio(it);
+      } catch (e) {
+        console.error('Oldindan yuklash xato:', it.id, e.message);
+      }
+    }
+  })();
+}
+
+const activeDownloads = new Set();
+
+async function downloadMusic(chatId, item) {
+  const dlKey = `${chatId}:${item.url}`;
+  if (activeDownloads.has(dlKey)) return;
+  activeDownloads.add(dlKey);
+  const cached = cachePathFor(item);
+  console.log('Musiqa so\'raldi:', item.id, cached ? '(keshdan)' : '', item.title.slice(0, 40));
+  const status = await bot.sendMessage(chatId, `⏳ ${item.title} yuklanmoqda...`).catch(() => null);
+  try {
+    const fullPath = cached || (await ensureAudio(item));
+    console.log('Musiqa tayyor:', item.id);
+    const file = path.basename(fullPath);
+    const stat = fs.statSync(fullPath);
+    if (stat.size > 50 * 1024 * 1024) throw new Error('Musiqa hajmi 50 MB dan katta');
+    const ext = path.extname(file).slice(1).toLowerCase();
+    if (status) await bot.deleteMessage(chatId, status.message_id).catch(() => {});
+    if (ext === 'mp3' || ext === 'm4a') {
+      await bot.sendAudio(
+        chatId,
+        fs.createReadStream(fullPath),
+        {
+          title: item.title.slice(0, 64),
+          performer: (item.uploader || '').slice(0, 64),
+          duration: Math.round(item.duration || 0),
+          reply_markup: mainKeyboard.reply_markup,
+        },
+        { filename: file, contentType: ext === 'mp3' ? 'audio/mpeg' : 'audio/mp4' }
+      );
+    } else {
+      await bot.sendDocument(chatId, fs.createReadStream(fullPath), { reply_markup: mainKeyboard.reply_markup }, { filename: file });
+    }
+  } catch (e) {
+    console.error('Musiqa yuklash xato:', e.message);
+    const reason = /50 MB|max-filesize|larger than/i.test(e.message)
+      ? 'Musiqa hajmi juda katta (50 MB dan oshadi).'
+      : 'Musiqani yuklab bo\'lmadi. Boshqa natijani tanlab ko\'ring.';
+    if (status) {
+      await bot.editMessageText(`❌ ${reason}`, { chat_id: chatId, message_id: status.message_id }).catch(() => {});
+    } else {
+      await bot.sendMessage(chatId, `❌ ${reason}`).catch(() => {});
+    }
+  } finally {
+    activeDownloads.delete(dlKey);
+  }
+}
+
+// ---------- Buyruqlar ----------
+bot.onText(/^\/start/, (msg) => {
+  mode.set(msg.chat.id, 'main');
+  bot.sendMessage(
+    msg.chat.id,
+    'Salom! Quyidagi tugmalardan birini tanlang:\n\n' +
+      `${BTN_TTS} — matnni ovozli xabarga aylantirish\n` +
+      `${BTN_SETTINGS} — ovoz tezligi, jinsi va harakterini sozlash\n\n` +
+      'Shuningdek, tugma bosmasdan musiqa nomi yoki ijrochi nomini yozsangiz — men uni topib beraman.',
+    mainKeyboard
+  );
+});
+
+bot.on('message', async (msg) => {
+  if (!msg.text) return;
+  const chatId = msg.chat.id;
+  const raw = msg.text.trim();
+  if (raw.startsWith('/')) return;
+  const text = stripCheck(raw);
+  const curMode = mode.get(chatId) || 'main';
+
+  // --- Instagram linki ---
+  const igMatch = raw.match(IG_REGEX);
+  if (igMatch) {
+    await downloadInstagram(chatId, igMatch[0]);
+    return;
+  }
+
+  // --- Asosiy tugmalar ---
+  if (raw === BTN_TTS) {
+    mode.set(chatId, 'tts');
+    await bot.sendMessage(chatId, 'Matni yozing, men uni ovozga aylantirib beraman.', mainKeyboard);
+    return;
+  }
+
+  if (raw === BTN_SETTINGS) {
+    await showSettingsMenu(chatId);
+    return;
+  }
+
+  // --- Ovoz sozlamalari bo'limlari ---
+  if (raw === BTN_SPEED) {
+    mode.set(chatId, 'speed');
+    await speedMenu(chatId);
+    return;
+  }
+
+  if (raw === BTN_GENDER) {
+    mode.set(chatId, 'gender');
+    await genderMenu(chatId);
+    return;
+  }
+
+  if (raw === BTN_CHARACTER) {
+    mode.set(chatId, 'character');
+    await characterMenu(chatId);
+    return;
+  }
+
+  if (raw === BTN_BACK) {
+    if (curMode === 'speed' || curMode === 'gender' || curMode === 'character') {
+      await showSettingsMenu(chatId);
+    } else {
+      mode.set(chatId, 'tts');
+      await bot.sendMessage(chatId, 'Bosh menyu. Tugmalardan birini tanlang:', mainKeyboard);
+    }
+    return;
+  }
+
+  // --- Tezlik tanlash ---
+  if (curMode === 'speed') {
+    const opt = SPEEDS.find((s) => s.label === text);
+    if (opt) {
+      const s = getSettings(chatId);
+      s.speed = opt.id;
+      saveSettings();
+      await bot.sendMessage(chatId, `${CHECK}Tezlik: ${opt.label}`);
+      await speedMenu(chatId);
+      return;
+    }
+  }
+
+  // --- Jins tanlash ---
+  if (curMode === 'gender') {
+    const opt = GENDERS.find((g) => g.label === text);
+    if (opt) {
+      const s = getSettings(chatId);
+      s.gender = opt.id;
+      saveSettings();
+      await bot.sendMessage(chatId, `${CHECK}Jins: ${opt.label}`);
+      await genderMenu(chatId);
+      return;
+    }
+  }
+
+  // --- Harakter tanlash ---
+  if (curMode === 'character') {
+    const opt = CHARACTERS.find((c) => c.label === text);
+    if (opt) {
+      const s = getSettings(chatId);
+      s.character = opt.id;
+      saveSettings();
+      await bot.sendMessage(chatId, `${CHECK}Harakter: ${opt.label}`);
+      await characterMenu(chatId);
+      return;
+    }
+  }
+
+  // --- Matnni ovozga aylantirish ---
+  if (curMode === 'tts') {
+    const wait = await bot.sendMessage(chatId, '⏳ Ovoz tayyorlanmoqda...');
+    try {
+      const audio = await textToSpeech(raw, chatId);
+      await bot.deleteMessage(chatId, wait.message_id).catch(() => {});
+      await bot.sendVoice(
+        chatId,
+        audio,
+        { filename: 'ovoz.ogg' },
+        { contentType: 'audio/ogg', reply_markup: mainKeyboard.reply_markup }
+      );
+    } catch (e) {
+      console.error('TTS xato:', e.message);
+      await bot.editMessageText('Xatolik yuz berdi. Qayta urinib ko\'ring.', {
+        chat_id: chatId,
+        message_id: wait.message_id,
+      }).catch(() => {});
+    }
+    return;
+  }
+
+  // Sozlamalar menyusidagi matn
+  if (curMode === 'menu' || curMode === 'settings') {
+    await bot.sendMessage(chatId, 'Tugmalardan birini tanlang:', settingsKeyboard);
+    return;
+  }
+
+  // Tugma bosilmagan oddiy matn: musiqa qidirish
+  await musicSearch(chatId, raw);
+});
+
+// ---------- Inline tugmalar (musiqa qidiruvi) ----------
+async function handleCallback(q) {
+  const msg = q.message;
+  const data = q.data || '';
+  const answer = (extra) => bot.answerCallbackQuery(q.id, extra).catch(() => {});
+  if (!msg) { await answer(); return; }
+  const chatId = msg.chat.id;
+  const [type, id, arg] = data.split(':');
+  const s = searches.get(id);
+
+  if (type === 'mx') {
+    await answer();
+    searches.delete(id);
+    await bot.editMessageText('Qidiruv bekor qilindi.', {
+      chat_id: chatId,
+      message_id: msg.message_id,
+    }).catch(() => {});
+    return;
+  }
+
+  if (!s) {
+    await answer({ text: 'Bu qidiruv eskirgan. Qaytadan qidiring.' });
+    return;
+  }
+
+  if (type === 'mp') {
+    const totalPages = Math.max(1, Math.ceil(s.items.length / MUSIC_PAGE_SIZE));
+    const page = Number(arg);
+    if (!Number.isFinite(page) || page < 0) { await answer({ text: 'Bu birinchi sahifa.' }); return; }
+    if (page >= totalPages) { await answer({ text: 'Bu oxirgi sahifa.' }); return; }
+    await answer();
+    const p = musicPage(id, page);
+    if (p) {
+      await bot.editMessageText(p.text, {
+        chat_id: chatId,
+        message_id: msg.message_id,
+        reply_markup: p.reply_markup,
+      }).catch(() => {});
+    }
+    return;
+  }
+
+  if (type === 'ms') {
+    const idx = Number(arg);
+    const item = s.items[idx];
+    if (!item) { await answer(); return; }
+    await answer({ text: '⏳ Yuklanmoqda...' });
+    // Ro'yxat va tugmalar o'zgartirilmaydi, shuning uchun bir nechta qo'shiq tanlash mumkin
+    downloadMusic(chatId, item).catch((e) => console.error('Musiqa yuklash xato:', e.message));
+    return;
+  }
+  await answer();
+}
+
+bot.on('callback_query', (q) => {
+  handleCallback(q).catch((e) => console.error('Callback xato:', e.message));
+});
+
+// ---------- Ishonchli polling (uzilishlarda o'zi qayta ulanadi) ----------
+// Telegram bilan aloqa alohida https moduli orqali: fon yuklamalari unga xalaqit bermaydi
+let updateOffset = 0;
+let pollErrors = 0;
+
+function fetchUpdates(timeoutSec, abortMs) {
+  return new Promise((resolve, reject) => {
+    const body = JSON.stringify({
+      offset: updateOffset,
+      timeout: timeoutSec,
+      limit: 100,
+      allowed_updates: ['message', 'callback_query'],
+    });
+    const req = https.request(
+      {
+        hostname: 'api.telegram.org',
+        path: `/bot${TOKEN}/getUpdates`,
+        method: 'POST',
+        agent: false,
+        headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
+      },
+      (res) => {
+        let raw = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => { raw += c; });
+        res.on('end', () => {
+          clearTimeout(timer);
+          try {
+            resolve(JSON.parse(raw));
+          } catch {
+            reject(new Error(`JSON xato (HTTP ${res.statusCode})`));
+          }
+        });
+      }
+    );
+    const timer = setTimeout(() => req.destroy(new Error('timeout')), abortMs);
+    req.on('error', (e) => { clearTimeout(timer); reject(e); });
+    req.end(body);
+  });
+}
+
+async function pollLoop() {
+  for (;;) {
+    try {
+      const data = await fetchUpdates(25, 45000);
+      if (!data.ok) throw new Error(data.description || 'API xato');
+      pollErrors = 0;
+      for (const upd of data.result || []) {
+        updateOffset = Math.max(updateOffset, upd.update_id + 1);
+        const m = upd.message;
+        const c = upd.callback_query;
+        if (m) console.log('Xabar:', m.chat && m.chat.id, String(m.text || m.caption || '[boshqa]').slice(0, 60).replace(/\n/g, ' '));
+        else if (c) console.log('Callback:', c.data);
+        try {
+          bot.processUpdate(upd);
+        } catch (e) {
+          console.error('Update xato:', e.message);
+        }
+      }
+    } catch (e) {
+      pollErrors++;
+      if (pollErrors <= 3 || pollErrors % 20 === 0) console.error('Polling xato:', e.message);
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  }
+}
+
+process.on('unhandledRejection', (e) => console.error('Unhandled:', e && e.message ? e.message : e));
+process.on('uncaughtException', (e) => console.error('Uncaught:', e && e.message ? e.message : e));
+
+// Render kabi bepul hostinglar uchun kichik HTTP server: xizmat uxlab qolmasligi uchun
+const PORT = Number(process.env.PORT) || 0;
+if (PORT) {
+  http
+    .createServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('ok');
+    })
+    .listen(PORT, '0.0.0.0', () => console.log('HTTP server port:', PORT));
+  const selfUrl = process.env.RENDER_EXTERNAL_URL;
+  if (selfUrl) {
+    setInterval(() => {
+      fetch(selfUrl, { signal: AbortSignal.timeout(20000) }).catch(() => {});
+    }, 10 * 60 * 1000);
+  }
+}
+
+console.log('Bot ishga tushdi');
+pollLoop();
+// Proxy'larni fonda doim yangilab turamiz
+loadProxyCache();
+proxyKeeperLoop().catch((e) => console.error('Proxy keeper xato:', e.message));
