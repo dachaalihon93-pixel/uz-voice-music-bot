@@ -976,6 +976,25 @@ async function downloadSamplecutOnce(videoUrl, outDir) {
   }
 }
 
+// Xcasper (ytv.xcasper.space) — bepul API, proxysiz to'g'ridan-to'g'ri MP3 qaytaradi
+async function downloadFromXcasper(videoId, outDir, provider = 's4') {
+  const res = await fetch(`https://ytv.xcasper.space/api/${provider}/${videoId}`, {
+    signal: AbortSignal.timeout(45000),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const ct = res.headers.get('content-type') || '';
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (!/audio|octet-stream/i.test(ct) && !buf.slice(0, 3).toString().startsWith('ID3')) {
+    throw new Error(`audio emas (${ct})`);
+  }
+  if (buf.length < 10000) throw new Error('fayl bo\'sh');
+  if (buf.length > 50 * 1024 * 1024) throw new Error('Musiqa hajmi 50 MB dan katta');
+  fs.mkdirSync(outDir, { recursive: true });
+  const file = path.join(outDir, 'audio.mp3');
+  fs.writeFileSync(file, buf);
+  return file;
+}
+
 // SoundCloud'dan xuddi shu qo'shiqni topib yuklash (proxysiz, tez ishlaydi)
 async function downloadFromSoundCloud(title, outDir) {
   const scItems = await searchSoundCloud(cleanSongQuery(title) || title, 5).catch(() => []);
@@ -1293,22 +1312,28 @@ async function ensureAudio(item) {
     try {
       const isYt = Boolean(item.id) || /youtube\.com|youtu\.be/i.test(item.url || '');
       if (!isYt) throw new Error('yuklab bo\'lmadi');
-      // Uch usul bir vaqtda boshlanadi, qaysi biri birinchi tayyorlasa — o'sha olinadi:
-      // 1) samplecut API (juda tez, lekin ba'zan band), 2) SoundCloud (proxysiz, ishonchli),
-      // 3) proxylar orqali YouTube (biroz kutgandan keyin, protsessorni behuda band qilmaslik uchun)
-      const runners = [
-        downloadSamplecutOnce(item.url, path.join(outDir, 'scut')),
-        downloadFromSoundCloud(item.title, path.join(outDir, 'sc')),
-        (async () => {
-          await new Promise((r) => setTimeout(r, 9000));
-          return downloadViaProxies(item.url, path.join(outDir, 'px'));
-        })(),
-      ];
+      // Usullar bir vaqtda boshlanadi, qaysi biri birinchi tayyorlasa — o'sha olinadi:
+      // 1) samplecut API (juda tez, lekin ba'zan band), 2) Xcasper (proxysiz MP3),
+      // 3) SoundCloud (proxysiz), 4) proxylar orqali YouTube (biroz kutgandan keyin)
+      const vid = item.id || (String(item.url || '').match(/(?:v=|youtu\.be\/|shorts\/)([A-Za-z0-9_-]{11})/) || [])[1];
+      const runners = vid
+        ? [
+            downloadSamplecutOnce(item.url, path.join(outDir, 'scut')),
+            downloadFromXcasper(vid, path.join(outDir, 'xc4'), 's4'),
+            downloadFromSoundCloud(item.title, path.join(outDir, 'sc')),
+            (async () => {
+              await new Promise((r) => setTimeout(r, 15000));
+              return downloadViaProxies(item.url, path.join(outDir, 'px'));
+            })(),
+          ]
+        : [downloadFromSoundCloud(item.title, path.join(outDir, 'sc'))];
       for (const r of runners) r.catch(() => {});
       let fullPath;
       try {
         fullPath = await Promise.any(runners);
-      } catch {
+      } catch (e) {
+        const errs = (e && e.errors ? e.errors : []).map((x) => x && x.message).join(' | ');
+        console.error('Barcha usullar ishlamadi:', errs.slice(0, 300));
         throw new Error('yuklab bo\'lmadi');
       }
       const stat = fs.statSync(fullPath);
