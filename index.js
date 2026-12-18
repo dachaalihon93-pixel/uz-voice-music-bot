@@ -560,12 +560,60 @@ function cleanSongQuery(title) {
 }
 
 // ---------- YouTube qidiruv ----------
-function searchYouTube(query, limit = 30) {
+function parseDurationText(t) {
+  const p = String(t || '').split(':').map(Number);
+  if (!p.length || p.some((n) => !Number.isFinite(n))) return 0;
+  return p.reduce((a, n) => a * 60 + n, 0);
+}
+
+// Tez qidiruv: YouTube ichki (Innertube) API orqali, yt-dlp ishga tushirilmaydi (~1 s)
+async function searchYouTubeFast(query) {
+  const res = await fetch(
+    'https://www.youtube.com/youtubei/v1/search?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8&prettyPrint=false',
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'user-agent': WEB_UA },
+      body: JSON.stringify({
+        context: { client: { clientName: 'WEB', clientVersion: '2.20240101.00.00', hl: 'en', gl: 'US' } },
+        query,
+      }),
+      signal: AbortSignal.timeout(8000),
+    }
+  );
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  const items = [];
+  const seen = new Set();
+  const walk = (o) => {
+    if (!o || typeof o !== 'object') return;
+    if (Array.isArray(o)) { for (const x of o) walk(x); return; }
+    const v = o.videoRenderer;
+    if (v && v.videoId && v.title) {
+      const title = (v.title.runs || []).map((r) => r.text).join('') || v.title.simpleText || '';
+      if (title && !seen.has(v.videoId)) {
+        seen.add(v.videoId);
+        items.push({
+          id: v.videoId,
+          title,
+          duration: parseDurationText(v.lengthText && v.lengthText.simpleText),
+          url: `https://www.youtube.com/watch?v=${v.videoId}`,
+          uploader: (v.ownerText && v.ownerText.runs && v.ownerText.runs[0] && v.ownerText.runs[0].text) || '',
+          source: 'youtube',
+        });
+      }
+    }
+    for (const k in o) walk(o[k]);
+  };
+  walk(data);
+  return items;
+}
+
+function searchYouTubeYtDlp(query, limit = 30) {
   return new Promise((resolve, reject) => {
     execFile(
       YTDLP,
       ['--flat-playlist', '--dump-json', '--no-warnings', `ytsearch${limit}:${query}`],
-      { timeout: 45000, maxBuffer: 64 * 1024 * 1024 },
+      { timeout: 20000, maxBuffer: 64 * 1024 * 1024 },
       (err, stdout, stderr) => {
         if (err && !stdout) {
           reject(new Error((stderr || err.message || '').trim().slice(-300)));
@@ -592,6 +640,16 @@ function searchYouTube(query, limit = 30) {
       }
     );
   });
+}
+
+async function searchYouTube(query, limit = 30) {
+  try {
+    const fast = await searchYouTubeFast(query);
+    if (fast.length) return fast.slice(0, limit);
+  } catch (e) {
+    console.error('Tez qidiruv ishlamadi:', e.message);
+  }
+  return searchYouTubeYtDlp(query, limit);
 }
 
 // ---------- Proxy puli (YouTube bloklagan IP uchun) ----------
@@ -777,9 +835,9 @@ async function proxyKeeperLoop() {
         proxyPool.lastListsFetch = now;
       }
       // Avval eski ishlaydigan proxylarni qayta tekshiramiz, keyin yangi nomzodlarni
-      const queue = proxyPool.working.filter((w) => now - w.ts > 15000).map((w) => w.proxy);
+      const queue = proxyPool.working.filter((w) => now - w.ts > 30000).map((w) => w.proxy);
       const inQueue = new Set(queue);
-      while (queue.length < 8 && proxyPool.cursor < proxyPool.candidates.length) {
+      while (queue.length < 6 && proxyPool.cursor < proxyPool.candidates.length) {
         const c = proxyPool.candidates[proxyPool.cursor++];
         if (inQueue.has(c)) continue;
         if (proxyPool.working.some((w) => w.proxy === c && now - w.ts <= 15000)) continue;
@@ -796,14 +854,14 @@ async function proxyKeeperLoop() {
       const pageCands = queue.filter((px) => !workingNow.has(px));
       const knownOnes = queue.filter((px) => workingNow.has(px));
       const [pageRes, knownRes] = await Promise.all([
-        mapLimit(pageCands, 4, async (px) => ({ px, ms: await testProxy(px) })),
-        mapLimit(knownOnes, 2, async (px) => ({ px, ms: await testProxyDownload(px) })),
+        mapLimit(pageCands, 3, async (px) => ({ px, ms: await testProxy(px) })),
+        mapLimit(knownOnes, 1, async (px) => ({ px, ms: await testProxyDownload(px) })),
       ]);
       const okMap = new Map();
       for (const r of pageRes) if (r.ms > 0) okMap.set(r.px, r.ms);
       // Sahifa testidan o'tgan nomzodlarni haqiqiy yuklash bilan tasdiqlaymiz
       const candOk = [...okMap.keys()];
-      const candDl = await mapLimit(candOk, 2, async (px) => ({ px, ms: await testProxyDownload(px) }));
+      const candDl = await mapLimit(candOk, 1, async (px) => ({ px, ms: await testProxyDownload(px) }));
       okMap.clear();
       for (const r of knownRes) if (r.ms > 0) okMap.set(r.px, r.ms);
       for (const r of candDl) if (r.ms > 0) okMap.set(r.px, r.ms);
@@ -889,10 +947,11 @@ function findAudioFile(dir) {
   }
 }
 
-// Tez usul: samplecut.app bepul API orqali to'g'ridan-to'g'ri MP3 yuklab olish (proxysiz, ~3-5 soniya)
-async function downloadSamplecutOnce(videoUrl, outDir, timeoutMs) {
+// Tez usul: samplecut.app bepul API orqali to'g'ridan-to'g'ri MP3 yuklab olish (proxysiz)
+// Vaqt chegarasi qisqa: API band bo'lsa darhol boshqa usulga o'tamiz
+async function downloadSamplecutOnce(videoUrl, outDir) {
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  const timer = setTimeout(() => ac.abort(), 8000);
   try {
     const res = await fetch('https://api.samplecut.app/v1/downloads', {
       method: 'POST',
@@ -908,6 +967,7 @@ async function downloadSamplecutOnce(videoUrl, outDir, timeoutMs) {
     const buf = Buffer.from(await dl.arrayBuffer());
     if (buf.length < 10000) throw new Error('fayl bo\'sh');
     if (buf.length > 50 * 1024 * 1024) throw new Error('Musiqa hajmi 50 MB dan katta');
+    fs.mkdirSync(outDir, { recursive: true });
     const file = path.join(outDir, 'audio.mp3');
     fs.writeFileSync(file, buf);
     return file;
@@ -916,28 +976,23 @@ async function downloadSamplecutOnce(videoUrl, outDir, timeoutMs) {
   }
 }
 
-// Vaqtinchalik xatolarda (tarmoq uzilishi, 5xx) bir marta qayta urinadi
-async function downloadSamplecut(videoUrl, outDir) {
-  try {
-    return await downloadSamplecutOnce(videoUrl, outDir, 40000);
-  } catch (e) {
-    if (/HTTP 4(?!29)\d\d/.test(e.message || '')) throw e; // 4xx (429 dan tashqari) — qayta urinish foydasiz
-    await new Promise((r) => setTimeout(r, 800));
-    return await downloadSamplecutOnce(videoUrl, outDir, 40000);
-  }
+// SoundCloud'dan xuddi shu qo'shiqni topib yuklash (proxysiz, tez ishlaydi)
+async function downloadFromSoundCloud(title, outDir) {
+  const scItems = await searchSoundCloud(cleanSongQuery(title) || title, 5).catch(() => []);
+  const want = textTokens(title);
+  const best = scItems
+    .map((x) => ({ x, s: titleScore(x, want) }))
+    .sort((a, b) => b.s - a.s)[0];
+  if (!best || best.s <= 0) throw new Error('SoundCloud topilmadi');
+  fs.mkdirSync(outDir, { recursive: true });
+  const res = await runYtDlpDownload(best.x.url, path.join(outDir, 'audio.%(ext)s'), null, 25000);
+  const f = res.ok ? findAudioFile(outDir) : null;
+  if (!f) throw new Error('SoundCloud yuklanmadi');
+  return f;
 }
 
-// YouTube'dan audio yuklab olish: avval tez API, keyin proylar orqali
-async function downloadYouTubeAudio(videoUrl, outDir) {
-  try {
-    const fast = await downloadSamplecut(videoUrl, outDir);
-    if (fast) {
-      console.log('YouTube yuklandi (tez usul)');
-      return fast;
-    }
-  } catch (e) {
-    console.error('Tez usul ishlamadi:', e.message);
-  }
+// Zaxira usul: proxylar orqali yt-dlp bilan yuklash
+async function downloadViaProxies(videoUrl, outDir) {
   if (proxyPool.directBlocked === undefined) proxyPool.directBlocked = true;
   const directDir = path.join(outDir, 'direct');
   fs.mkdirSync(directDir, { recursive: true });
@@ -952,15 +1007,15 @@ async function downloadYouTubeAudio(videoUrl, outDir) {
     }
   }
 
-  const deadline = Date.now() + 35000;
+  const deadline = Date.now() + 20000;
   while (Date.now() < deadline) {
-      const proxies = (await ensureFreshProxies(1, 8000)).slice(0, 6);
+      const proxies = (await ensureFreshProxies(1, 5000)).slice(0, 6);
       if (!proxies.length) continue;
       const attempts = [];
       proxies.forEach((proxy, i) => {
         const dir = path.join(outDir, `p${Date.now()}_${i}`);
         fs.mkdirSync(dir, { recursive: true });
-        const p = runYtDlpDownload(videoUrl, path.join(dir, 'audio.%(ext)s'), proxy, 20000);
+        const p = runYtDlpDownload(videoUrl, path.join(dir, 'audio.%(ext)s'), proxy, 15000);
         p.catch(() => {});
         attempts.push({ proxy, p, dir });
       });
@@ -1051,7 +1106,7 @@ function searchSoundCloud(query, limit = 30) {
     execFile(
       YTDLP,
       ['--flat-playlist', '--dump-json', '--no-warnings', `scsearch${limit}:${query}`],
-      { timeout: 60000, maxBuffer: 64 * 1024 * 1024 },
+      { timeout: 15000, maxBuffer: 64 * 1024 * 1024 },
       (err, stdout, stderr) => {
         if (err && !stdout) {
           reject(new Error((stderr || err.message || '').trim().slice(-300)));
@@ -1236,31 +1291,29 @@ async function ensureAudio(item) {
   const p = (async () => {
     const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mus-'));
     try {
-      let fullPath = null;
-      if (item.id || /youtube\.com|youtu\.be/i.test(item.url || '')) {
-        try {
-          fullPath = await downloadYouTubeAudio(item.url, outDir);
-        } catch (e) {
-          console.error('YouTube yuklash xato:', e.message);
-        }
+      const isYt = Boolean(item.id) || /youtube\.com|youtu\.be/i.test(item.url || '');
+      if (!isYt) throw new Error('yuklab bo\'lmadi');
+      // Uch usul bir vaqtda boshlanadi, qaysi biri birinchi tayyorlasa — o'sha olinadi:
+      // 1) samplecut API (juda tez, lekin ba'zan band), 2) SoundCloud (proxysiz, ishonchli),
+      // 3) proxylar orqali YouTube (biroz kutgandan keyin, protsessorni behuda band qilmaslik uchun)
+      const runners = [
+        downloadSamplecutOnce(item.url, path.join(outDir, 'scut')),
+        downloadFromSoundCloud(item.title, path.join(outDir, 'sc')),
+        (async () => {
+          await new Promise((r) => setTimeout(r, 9000));
+          return downloadViaProxies(item.url, path.join(outDir, 'px'));
+        })(),
+      ];
+      for (const r of runners) r.catch(() => {});
+      let fullPath;
+      try {
+        fullPath = await Promise.any(runners);
+      } catch {
+        throw new Error('yuklab bo\'lmadi');
       }
-      // Zaxira usul: SoundCloud'dan xuddi shu qo'shiqni izlab yuklash
-      if (!fullPath) {
-        const scItems = await searchSoundCloud(cleanSongQuery(item.title) || item.title, 5).catch(() => []);
-        const want = textTokens(item.title);
-        const best = scItems
-          .map((x) => ({ x, s: titleScore(x, want) }))
-          .sort((a, b) => b.s - a.s)[0];
-        if (best && best.s > 0) {
-          const scDir = path.join(outDir, 'sc');
-          fs.mkdirSync(scDir, { recursive: true });
-          const res = await runYtDlpDownload(best.x.url, path.join(scDir, 'audio.%(ext)s'), null, 45000);
-          if (res.ok) fullPath = findAudioFile(scDir);
-        }
-      }
-      if (!fullPath) throw new Error('yuklab bo\'lmadi');
       const stat = fs.statSync(fullPath);
       if (stat.size > 50 * 1024 * 1024) throw new Error('Musiqa hajmi 50 MB dan katta');
+      console.log('Musiqa yuklandi:', item.id, path.basename(path.dirname(fullPath)));
       saveToCache(item, fullPath);
       return cachePathFor(item) || fullPath;
     } finally {
