@@ -1385,10 +1385,13 @@ async function downloadMusic(chatId, item) {
     if (stat.size > 50 * 1024 * 1024) throw new Error('Musiqa hajmi 50 MB dan katta');
     const ext = path.extname(file).slice(1).toLowerCase();
     if (status) await bot.deleteMessage(chatId, status.message_id).catch(() => {});
+    // Buffer sifatida yuboramiz: Telegram fayl hajmini boshidan biladi va qabul qilish tezroq bo'ladi
+    const buf = fs.readFileSync(fullPath);
+    const tSend = Date.now();
     if (ext === 'mp3' || ext === 'm4a') {
       await bot.sendAudio(
         chatId,
-        fs.createReadStream(fullPath),
+        buf,
         {
           title: item.title.slice(0, 64),
           performer: (item.uploader || '').slice(0, 64),
@@ -1398,8 +1401,9 @@ async function downloadMusic(chatId, item) {
         { filename: file, contentType: ext === 'mp3' ? 'audio/mpeg' : 'audio/mp4' }
       );
     } else {
-      await bot.sendDocument(chatId, fs.createReadStream(fullPath), { reply_markup: mainKeyboard.reply_markup }, { filename: file });
+      await bot.sendDocument(chatId, buf, { reply_markup: mainKeyboard.reply_markup }, { filename: file });
     }
+    console.log('Audio yuborildi:', item.id, `${Date.now() - tSend}ms`);
   } catch (e) {
     console.error('Musiqa yuklash xato:', e.message);
     const reason = /50 MB|max-filesize|larger than/i.test(e.message)
