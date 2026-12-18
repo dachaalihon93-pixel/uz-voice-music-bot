@@ -93,6 +93,10 @@ function stripCheck(text) {
 // ---------- Holat ----------
 // chatId -> 'main' | 'tts' | 'menu' | 'speed' | 'gender' | 'character'
 const mode = new Map();
+// TTS rejimi faqat tugma bosilgandan keyin 10 daqiqa ichida amal qiladi
+// chatId -> bosilgan vaqt (ms)
+const ttsAt = new Map();
+const TTS_WINDOW_MS = 10 * 60 * 1000;
 // chatId -> { speed, gender, character }
 const settings = new Map();
 
@@ -1364,6 +1368,7 @@ bot.on('message', async (msg) => {
   // --- Asosiy tugmalar ---
   if (raw === BTN_TTS) {
     mode.set(chatId, 'tts');
+    ttsAt.set(chatId, Date.now());
     await bot.sendMessage(chatId, 'Matni yozing, men uni ovozga aylantirib beraman.', mainKeyboard);
     return;
   }
@@ -1396,7 +1401,8 @@ bot.on('message', async (msg) => {
     if (curMode === 'speed' || curMode === 'gender' || curMode === 'character') {
       await showSettingsMenu(chatId);
     } else {
-      mode.set(chatId, 'tts');
+      mode.set(chatId, 'main');
+      ttsAt.delete(chatId);
       await bot.sendMessage(chatId, 'Bosh menyu. Tugmalardan birini tanlang:', mainKeyboard);
     }
     return;
@@ -1442,7 +1448,10 @@ bot.on('message', async (msg) => {
   }
 
   // --- Matnni ovozga aylantirish ---
-  if (curMode === 'tts') {
+  // Har bir matn uchun avval «🎤 Matndan ovozga» tugmasi bosilgan bo'lishi kerak
+  if (curMode === 'tts' && Date.now() - (ttsAt.get(chatId) || 0) <= TTS_WINDOW_MS) {
+    mode.set(chatId, 'main');
+    ttsAt.delete(chatId);
     const wait = await bot.sendMessage(chatId, '⏳ Ovoz tayyorlanmoqda...');
     try {
       const audio = await textToSpeech(raw, chatId);
@@ -1453,6 +1462,10 @@ bot.on('message', async (msg) => {
         { filename: 'ovoz.ogg' },
         { contentType: 'audio/ogg', reply_markup: mainKeyboard.reply_markup }
       );
+      await bot.sendMessage(
+        chatId,
+        `Yana ovoz kerak bo'lsa, avval «${BTN_TTS}» tugmasini bosing.`
+      ).catch(() => {});
     } catch (e) {
       console.error('TTS xato:', e.message);
       await bot.editMessageText('Xatolik yuz berdi. Qayta urinib ko\'ring.', {
