@@ -39,7 +39,7 @@ const BTN_FB_REQUEST = '❗ Murojaat';
 const fbPending = new Map(); // chatId -> 'taklif' | 'murojaat'
 
 const BTN_SPEED = '🎚 Ovoz tezligi';
-const BTN_GENDER = '🚻 Jinsi';
+const BTN_VOICES = '🗣 Ovozlar';
 const BTN_CHARACTER = '🎭 Harakter';
 const BTN_BACK = '⬅️ Ortga';
 
@@ -51,10 +51,98 @@ const SPEEDS = [
   { id: 'fast', label: '⚡ Tez', speed: 1.15 },
 ];
 
-const GENDERS = [
-  { id: 'male', label: '👦 O\'g\'il bola', voiceId: 'JBFqnCBsd6RMkjVDRZzb' },
-  { id: 'female', label: '👧 Qiz bola', voiceId: 'EXAVITQu4vr4xnSDxMaL' },
+// Ovozlar: har biri alohida ism, ElevenLabs ovozi va tabiiy yo'nalish tegi bilan
+const VOICES = [
+  {
+    id: 'jasur',
+    label: 'Jasur',
+    desc: "O'rta yoshdagi boydoq yigit, 20-22 yosh atrofida, tiniq ovoz, hirilashlar yo'q",
+    voiceId: 'bIHbv24MWmeRgasZH58o',
+    direction:
+      '[clear smooth young adult male voice, around 22 years old, resonant natural Uzbek speech, clean tone, no rasp, no whisper, even natural word stress]',
+    hmm: 'Hmm...',
+    stability: 0.5,
+    similarity: 0.85,
+  },
+  {
+    id: 'sardor',
+    label: 'Sardor',
+    desc: 'Yosh bola ovozi, 9-10 yosh',
+    voiceId: 'IKne3meq5aSn9XLyUdCD',
+    direction:
+      '[child voice, a 9 year old boy, light high pitched playful natural voice, clear and cheerful, even natural word stress]',
+    hmm: 'Hmm...',
+    stability: 0.45,
+    similarity: 0.85,
+  },
+  {
+    id: 'boboy',
+    label: 'Boboy',
+    desc: 'Juda qari odam ovozi',
+    voiceId: 'pqHfZKP75CvOlQylNhV4',
+    direction:
+      '[elderly man voice, very old grandfather, slow shaky breathy warm voice, natural Uzbek speech, even natural word stress]',
+    hmm: 'Hmm...',
+    stability: 0.4,
+    similarity: 0.85,
+  },
+  {
+    id: 'dilnoza',
+    label: 'Dilnoza',
+    desc: "O'rta yoshdagi qiz, 20-22 yosh atrofida, tiniq ovoz, hirilashlar yo'q",
+    voiceId: 'Xb7hH8MSUJpSbSDYk0k2',
+    direction:
+      '[clear bright young adult female voice, around 22 years old, smooth natural Uzbek speech, clean tone, no rasp, even natural word stress]',
+    hmm: 'Hmm...',
+    stability: 0.5,
+    similarity: 0.85,
+  },
+  {
+    id: 'malika',
+    label: 'Malika',
+    desc: 'Yosh qiz bola ovozi, 9-10 yosh',
+    voiceId: 'pFZP5JQG7iQjIQuC4Bku',
+    direction:
+      '[child voice, a 9 year old girl, light high pitched sweet clear voice, playful and natural, even natural word stress]',
+    hmm: 'Hmm...',
+    stability: 0.45,
+    similarity: 0.85,
+  },
+  {
+    id: 'buvi',
+    label: 'Buvi',
+    desc: 'Juda qari ayol ovozi',
+    voiceId: 'XrExE9yKIg1WjnnlVkGX',
+    direction:
+      '[elderly woman voice, very old grandmother, slow shaky breathy warm voice, natural Uzbek speech, even natural word stress]',
+    hmm: 'Hmm...',
+    stability: 0.4,
+    similarity: 0.85,
+  },
+  {
+    id: 'monster',
+    label: 'Monster',
+    desc: 'Klonlangan monster ovozi',
+    voiceId: 'nPczCjzI2devNBz1zQrb',
+    direction:
+      '[huge monster creature voice, deep rumbling growl, dark menacing scary bass tone, echoing, powerful]',
+    hmm: 'Hmm...',
+    stability: 0.35,
+    similarity: 0.8,
+  },
+  {
+    id: 'alvasti',
+    label: 'Alvasti',
+    desc: 'Klonlangan alvasti ayol ovozi',
+    voiceId: 'AZnzlk1XvdvUeBnXmlld',
+    direction:
+      '[evil ghost woman voice, eerie haunting whispery female voice, creepy mysterious, echoing]',
+    hmm: 'Hmm...',
+    stability: 0.35,
+    similarity: 0.8,
+  },
 ];
+const GENDER_TO_VOICE = { male: 'jasur', female: 'dilnoza' };
 
 // Har bir harakter uchun tabiiy ovoz yo'nalishi (Eleven v4 audio teglari),
 // o'ziga mos "hmm" tovushi, chuqur nafas belgisi va ovoz sozlamalari
@@ -127,7 +215,19 @@ const CHARACTERS = [
   },
 ];
 
-const DEFAULTS = { speed: 'normal', gender: 'female', character: 'normal' };
+const DEFAULTS = { speed: 'normal', voice: 'dilnoza', character: 'normal' };
+
+// Eski sozlamalardagi "gender" ni yangi "voice" ga o'giradi
+function normalizeSettings(s) {
+  const out = { ...DEFAULTS, ...(s || {}) };
+  if (!VOICES.some((v) => v.id === out.voice)) {
+    out.voice = (s && GENDER_TO_VOICE[s.gender]) || DEFAULTS.voice;
+  }
+  if (!SPEEDS.some((x) => x.id === out.speed)) out.speed = DEFAULTS.speed;
+  if (!CHARACTERS.some((c) => c.id === out.character)) out.character = DEFAULTS.character;
+  delete out.gender;
+  return out;
+}
 
 // ---------- Klaviaturalar ----------
 function kb(rows) {
@@ -141,7 +241,7 @@ function mainKeyboardFor(chatId) {
 }
 
 const settingsKeyboard = kb([
-  [{ text: BTN_SPEED }, { text: BTN_GENDER }],
+  [{ text: BTN_SPEED }, { text: BTN_VOICES }],
   [{ text: BTN_CHARACTER }],
   [{ text: BTN_BACK }],
 ]);
@@ -173,7 +273,7 @@ const settings = new Map();
 try {
   if (fs.existsSync('settings.json')) {
     const data = JSON.parse(fs.readFileSync('settings.json', 'utf8'));
-    for (const [k, v] of Object.entries(data)) settings.set(Number(k), { ...DEFAULTS, ...v });
+    for (const [k, v] of Object.entries(data)) settings.set(Number(k), normalizeSettings(v));
   }
 } catch (e) {
   console.error('settings.json o\'qilmadi:', e.message);
@@ -185,6 +285,8 @@ function saveSettings() {
 
 function getSettings(chatId) {
   if (!settings.has(chatId)) settings.set(chatId, { ...DEFAULTS });
+  const s = settings.get(chatId);
+  if (!VOICES.some((v) => v.id === s.voice)) settings.set(chatId, normalizeSettings(s));
   return settings.get(chatId);
 }
 
@@ -229,13 +331,9 @@ function uzWordToIpa(word) {
 // Faqat aniq noto'g'ri o'qiladigan so'zlarni IPA bilan tuzatamiz.
 // Boshqa so'zlarga urg'u qo'shmaymiz: model o'zbek tilini o'zi tabiiy o'qiydi.
 function applyPronunciationFixes(text) {
-  if (MODEL_ID !== 'eleven_v4' && MODEL_ID !== 'eleven_v4_turbo') return text;
-  let out = text;
-  for (const [word, ipa] of IPA_FIXES) {
-    const re = new RegExp(`(?<![\\p{L}])${word}(?![\\p{L}])`, 'giu');
-    out = out.replace(re, ipa);
-  }
-  return out;
+  // IPA urg'u belgilari ayrim so'zlarga haddan tashqari kuchli urg'u berardi.
+  // Endi model o'zbekchani tabiiy, tekis urg'u bilan o'qiydi.
+  return text;
 }
 
 // ---------- TTS ----------
@@ -289,11 +387,35 @@ function addBreaths(text, breath) {
   return sentences.join(' ');
 }
 
-// Har bir harakterga mos tabiiy matn tuzamiz: yo'nalish tegi + "hmm" + nafas
-function buildSpokenText(text, charOpt, speedOpt) {
+// "Hmm" ni har gap boshiga emas, faqat ma'noga mos joylarga qo'yamiz:
+// fikr boshlaydigan/taqqoslaydigan gaplar oldiga yoki uzun matn o'rtasiga.
+const HMM_STARTERS = /^(lekin|ammo|biroq|aslida|aslini olganda|ya'ni|demak|xullas|bilasanmi|bilasizmi|shuning uchun|keyin|to'g'ri|mayli|nima deyish mumkin|gap shundaki|bir narsa|ha|yo'q|afsuski|baxtimizga|shunisi|shu sababli)/iu;
+function addHmms(text, hmm) {
+  const parts = text.match(/[^.!?…]+[.!?…]+["»”']*|[^.!?…]+$/g) || [];
+  if (parts.length < 2 || text.length < 60) return text;
+  let count = 0;
+  for (let i = 1; i < parts.length && count < 2; i++) {
+    const s = parts[i].trim();
+    if (HMM_STARTERS.test(s) && s.length > 12) {
+      parts[i] = ` ${hmm} ` + parts[i].replace(/^\s+/, '');
+      count++;
+    }
+  }
+  if (count === 0 && parts.length >= 3 && text.length >= 110) {
+    const mid = Math.floor(parts.length / 2);
+    if (mid >= 1 && mid < parts.length) {
+      parts[mid] = ` ${hmm} ` + parts[mid].replace(/^\s+/, '');
+    }
+  }
+  return parts.join('').replace(/[ \t]{2,}/g, ' ').trim();
+}
+
+// Matnni tabiiy tayyorlaymiz: yo'nalish tegi + ma'noli joydagi "hmm" + nafas
+function buildSpokenText(text, charOpt, speedOpt, voiceOpt) {
   let t = applyPronunciationFixes(String(text || ''));
   t = addBreaths(t, charOpt.breath || '[inhales deeply]');
-  const head = [charOpt.direction, charOpt.hmm || 'Hmm...'];
+  t = addHmms(t, voiceOpt && voiceOpt.hmm ? voiceOpt.hmm : charOpt.hmm || 'Hmm...');
+  const head = [voiceOpt ? voiceOpt.direction : '', charOpt.direction];
   if (speedOpt && speedOpt.id !== 'normal' && charOpt.pace && charOpt.pace[speedOpt.id]) {
     head.push(charOpt.pace[speedOpt.id]);
   }
@@ -301,14 +423,15 @@ function buildSpokenText(text, charOpt, speedOpt) {
 }
 
 async function elevenTTS(text, userSettings) {
-  const gender = GENDERS.find((g) => g.id === userSettings.gender) || GENDERS[1];
-  const speedOpt = SPEEDS.find((s) => s.id === userSettings.speed) || SPEEDS[1];
-  const charOpt = CHARACTERS.find((c) => c.id === userSettings.character) || CHARACTERS[0];
-  const voiceId = gender.voiceId || VOICE_ID;
+  const st = normalizeSettings(userSettings);
+  const voiceOpt = VOICES.find((v) => v.id === st.voice) || VOICES.find((v) => v.id === DEFAULTS.voice);
+  const speedOpt = SPEEDS.find((s) => s.id === st.speed) || SPEEDS[1];
+  const charOpt = CHARACTERS.find((c) => c.id === st.character) || CHARACTERS[0];
+  const voiceId = voiceOpt.voiceId || VOICE_ID;
   const isV4 = MODEL_ID === 'eleven_v4' || MODEL_ID === 'eleven_v4_turbo';
   // v4 da tezlik va uslub regulyatorlari yo'q: tezlikni audio teg orqali beramiz
   const spokenText = isV4
-    ? buildSpokenText(text, charOpt, speedOpt)
+    ? buildSpokenText(text, charOpt, speedOpt, voiceOpt)
     : (charOpt.tag ? charOpt.tag + ' ' : '') + text;
 
   const url = `https://api.elevenlabs.io/v1/text-to-speech/${voiceId}?output_format=opus_48000_128`;
@@ -318,12 +441,13 @@ async function elevenTTS(text, userSettings) {
     Accept: 'audio/ogg',
   };
 
-  console.log('TTS:', voiceId, MODEL_ID, gender.id, charOpt.id, speedOpt.id, 'belgi:', spokenText.length);
+  console.log('TTS:', voiceId, MODEL_ID, voiceOpt.id, charOpt.id, speedOpt.id, 'belgi:', spokenText.length);
 
   const payload = { text: spokenText, model_id: MODEL_ID };
+  const finalStability = voiceOpt.id === 'monster' || voiceOpt.id === 'alvasti' ? voiceOpt.stability : charOpt.stability;
   payload.voice_settings = isV4
-    ? { stability: charOpt.stability, similarity_boost: charOpt.similarity }
-    : { speed: speedOpt.speed, stability: charOpt.stability, similarity_boost: charOpt.similarity, style: 0.35 };
+    ? { stability: finalStability, similarity_boost: voiceOpt.similarity }
+    : { speed: speedOpt.speed, stability: finalStability, similarity_boost: voiceOpt.similarity, style: 0.35 };
   if (LANGUAGE_CODE) payload.language_code = LANGUAGE_CODE;
 
   // Model qabul qilmagan maydonni olib tashlab, qayta urinamiz
@@ -368,9 +492,19 @@ function characterMenu(chatId) {
   return bot.sendMessage(chatId, 'Harakterni tanlang:', optionsKeyboard(CHARACTERS, s.character));
 }
 
-function genderMenu(chatId) {
+function voicesKeyboard(selectedId) {
+  return optionsKeyboard(VOICES, selectedId);
+}
+
+async function voicesMenu(chatId) {
   const s = getSettings(chatId);
-  return bot.sendMessage(chatId, 'Jinsni tanlang:', optionsKeyboard(GENDERS, s.gender));
+  const cur = VOICES.find((v) => v.id === s.voice);
+  const list = VOICES.map((v) => `• ${v.label} — ${v.desc}`).join('\n');
+  await bot.sendMessage(
+    chatId,
+    `🗣 Ovozlar\n\nHozirgi ovoz: ${cur ? cur.label : '-'}\n\n${list}\n\nOvozni tugmadan tanlang:`,
+    voicesKeyboard(s.voice)
+  );
 }
 
 // ---------- Instagram video yuklash ----------
@@ -1920,7 +2054,7 @@ const isBlocked = (id) => blockedUsers.has(Number(id));
 const isExempt = (id) => isSuper(id) || admins.has(Number(id)) || exemptUsers.has(Number(id));
 
 function settingsKeyboardFor(chatId) {
-  const rows = [[{ text: BTN_SPEED }, { text: BTN_GENDER }], [{ text: BTN_CHARACTER }]];
+  const rows = [[{ text: BTN_SPEED }, { text: BTN_VOICES }], [{ text: BTN_CHARACTER }]];
   rows.push([{ text: BTN_BACK }]);
   return kb(rows);
 }
@@ -2641,7 +2775,7 @@ async function handleAdminCallback(chatId, data, msg, answer) {
       if (!item) { await answer({ text: 'Matn topilmadi.' }); return true; }
       await answer({ text: '⏳ Ovoz tayyorlanmoqda...' });
       try {
-        const st = { ...DEFAULTS, ...(item.s || {}) };
+        const st = normalizeSettings(item.s || {});
         const audio = await elevenTTS(item.text, st);
         const u = users.get(uid);
         await bot.sendMessage(
@@ -2966,9 +3100,9 @@ bot.on('message', async (msg) => {
     return;
   }
 
-  if (raw === BTN_GENDER) {
-    mode.set(chatId, 'gender');
-    await genderMenu(chatId);
+  if (raw === BTN_VOICES) {
+    mode.set(chatId, 'voice');
+    await voicesMenu(chatId);
     return;
   }
 
@@ -2979,7 +3113,7 @@ bot.on('message', async (msg) => {
   }
 
   if (raw === BTN_BACK) {
-    if (curMode === 'speed' || curMode === 'gender' || curMode === 'character') {
+    if (curMode === 'speed' || curMode === 'voice' || curMode === 'character') {
       await showSettingsMenu(chatId);
     } else {
       mode.set(chatId, 'main');
@@ -3002,17 +3136,18 @@ bot.on('message', async (msg) => {
     }
   }
 
-  // --- Jins tanlash ---
-  if (curMode === 'gender') {
-    const opt = GENDERS.find((g) => g.label === text);
+  // --- Ovoz tanlash ---
+  if (curMode === 'voice') {
+    const opt = VOICES.find((v) => v.label === text);
     if (opt) {
       const s = getSettings(chatId);
-      s.gender = opt.id;
+      s.voice = opt.id;
       saveSettings();
-      await bot.sendMessage(chatId, `${CHECK}Jins: ${opt.label}`);
-      await genderMenu(chatId);
+      await bot.sendMessage(chatId, `${CHECK}Ovoz: ${opt.label} — ${opt.desc}`);
+      await voicesMenu(chatId);
       return;
     }
+    if (raw === BTN_BACK) return;
   }
 
   // --- Harakter tanlash ---
@@ -3040,7 +3175,7 @@ bot.on('message', async (msg) => {
       addHistory(chatId, {
         t: Date.now(),
         text: raw,
-        s: { speed: stNow.speed, gender: stNow.gender, character: stNow.character },
+        s: { speed: stNow.speed, voice: stNow.voice, character: stNow.character },
       });
       scheduleSave();
       await bot.deleteMessage(chatId, wait.message_id).catch(() => {});
@@ -3231,8 +3366,10 @@ if (PORT) {
   const selfUrl = process.env.RENDER_EXTERNAL_URL;
   if (selfUrl) {
     setInterval(() => {
-      fetch(selfUrl, { signal: AbortSignal.timeout(20000) }).catch(() => {});
-    }, 10 * 60 * 1000);
+      fetch(selfUrl + '/healthz', { signal: AbortSignal.timeout(20000) })
+        .then((r) => console.log('Keepalive:', r.status))
+        .catch(() => {});
+    }, 5 * 60 * 1000);
   }
 }
 
