@@ -52,13 +52,75 @@ const GENDERS = [
   { id: 'female', label: '👧 Qiz bola', voiceId: 'EXAVITQu4vr4xnSDxMaL' },
 ];
 
+// Har bir harakter uchun tabiiy ovoz yo'nalishi (Eleven v4 audio teglari),
+// o'ziga mos "hmm" tovushi, chuqur nafas belgisi va ovoz sozlamalari
 const CHARACTERS = [
-  { id: 'normal', label: 'Odatiy', tag: '' },
-  { id: 'soft', label: 'Yumshoq', tag: '[soft voice]' },
-  { id: 'kind', label: 'Judayam mehribon', tag: '[warm, loving voice]' },
-  { id: 'happy', label: 'Xursand', tag: '[happy]' },
-  { id: 'sad', label: 'Hafa bo\'lgan', tag: '[sad]' },
-  { id: 'angry', label: 'Jahli chiqqan', tag: '[angry]' },
+  {
+    id: 'normal',
+    label: 'Odatiy',
+    tag: '',
+    direction: '[calm, friendly, natural conversational voice, native Uzbek speaker]',
+    hmm: 'Hmm...',
+    breath: '[inhales deeply]',
+    stability: 0.5,
+    similarity: 0.8,
+    pace: { slow: '[speaking slowly, calm measured pace]', fast: '[speaking a bit faster, brisk natural pace]' },
+  },
+  {
+    id: 'soft',
+    label: 'Yumshoq',
+    tag: '[soft voice]',
+    direction: '[soft, gentle, soothing voice, calm and tender]',
+    hmm: '[softly] Hmm...',
+    breath: '[inhales softly]',
+    stability: 0.45,
+    similarity: 0.8,
+    pace: { slow: '[speaking slowly, soft relaxed pace]', fast: '[speaking a bit faster, light and soft]' },
+  },
+  {
+    id: 'kind',
+    label: 'Judayam mehribon',
+    tag: '[warm, loving voice]',
+    direction: '[warm, loving, caring voice, smiling gently]',
+    hmm: '[warmly] Hmm...',
+    breath: '[inhales deeply]',
+    stability: 0.4,
+    similarity: 0.8,
+    pace: { slow: '[speaking slowly, warm soothing pace]', fast: '[speaking a bit faster, warm cheerful pace]' },
+  },
+  {
+    id: 'happy',
+    label: 'Xursand',
+    tag: '[happy]',
+    direction: '[cheerful, happy, smiling voice, upbeat and lively]',
+    hmm: '[cheerfully] Hmm...',
+    breath: '[inhales deeply]',
+    stability: 0.35,
+    similarity: 0.8,
+    pace: { slow: '[speaking slowly, cheerful relaxed pace]', fast: '[speaking faster, excited lively pace]' },
+  },
+  {
+    id: 'sad',
+    label: "Hafa bo'lgan",
+    tag: '[sad]',
+    direction: '[sad, melancholic, quiet voice, heavy and slow]',
+    hmm: '[sadly] Hmm...',
+    breath: '[sighs]',
+    stability: 0.4,
+    similarity: 0.8,
+    pace: { slow: '[speaking very slowly, sad heavy pace]', fast: '[speaking slowly, sad quiet pace]' },
+  },
+  {
+    id: 'angry',
+    label: 'Jahli chiqqan',
+    tag: '[angry]',
+    direction: '[angry, firm, irritated voice, stern and tense]',
+    hmm: '[annoyed] Hmm...',
+    breath: '[exhales sharply]',
+    stability: 0.35,
+    similarity: 0.8,
+    pace: { slow: '[speaking slowly, stern tense pace]', fast: '[speaking faster, angry sharp pace]' },
+  },
 ];
 
 const DEFAULTS = { speed: 'normal', gender: 'female', character: 'normal' };
@@ -160,6 +222,8 @@ function uzWordToIpa(word) {
   return `/${ipa}/`;
 }
 
+// Faqat aniq noto'g'ri o'qiladigan so'zlarni IPA bilan tuzatamiz.
+// Boshqa so'zlarga urg'u qo'shmaymiz: model o'zbek tilini o'zi tabiiy o'qiydi.
 function applyPronunciationFixes(text) {
   if (MODEL_ID !== 'eleven_v4' && MODEL_ID !== 'eleven_v4_turbo') return text;
   let out = text;
@@ -167,14 +231,6 @@ function applyPronunciationFixes(text) {
     const re = new RegExp(`(?<![\\p{L}])${word}(?![\\p{L}])`, 'giu');
     out = out.replace(re, ipa);
   }
-  // Oxiri "i" bilan tugagan o'zbekcha so'zlarga urg'uni to'g'ri qo'yish
-  out = out.replace(/(?<![\p{L}/ˈ])[\p{L}ʻ‘’'`´]+(?![\p{L}/])/gu, (tok) => {
-    const lower = tok.toLowerCase().replace(/[ʻ‘’`´']/g, "'");
-    if (!/^[a-z']+$/.test(lower)) return tok;
-    if (!lower.endsWith('i') || lower.endsWith('iy')) return tok;
-    if ((lower.match(/[aeiou]/g) || []).length < 2) return tok;
-    return uzWordToIpa(tok);
-  });
   return out;
 }
 
@@ -203,12 +259,53 @@ async function azureTTS(text) {
   return Buffer.from(await res.arrayBuffer());
 }
 
+// Gaplar orasiga chuqur nafas olish/olish belgisini mos joylarga qo'yadi
+function addBreaths(text, breath) {
+  const raw = text.replace(/\r/g, '').replace(/[ \t]+/g, ' ').trim();
+  if (!raw) return raw;
+  const found = raw.match(/[^.!?…]+[.!?…]+["»”']*|[^.!?…]+$/g) || [];
+  const sentences = found.map((s) => s.trim()).filter(Boolean);
+  if (!sentences.length) return raw;
+  const last = sentences[sentences.length - 1];
+  if (!/[.!?…]["»”']*$/.test(last)) sentences[sentences.length - 1] = last + '.';
+  const totalLen = sentences.join(' ').length;
+  if (sentences.length >= 2 && totalLen >= 50) {
+    sentences[0] = sentences[0] + ' ' + breath;
+  }
+  if (sentences.length >= 4 && totalLen >= 220) {
+    sentences[sentences.length - 1] = breath + ' ' + sentences[sentences.length - 1];
+  }
+  // Bitta uzun gap bo'lsa, birinchi verguldan keyin nafas olamiz
+  if (sentences.length === 1 && totalLen >= 120) {
+    const i = sentences[0].search(/[,:;]\s/);
+    if (i > 25) {
+      sentences[0] = sentences[0].slice(0, i + 1) + ' ' + breath + ' ' + sentences[0].slice(i + 1).trim();
+    }
+  }
+  return sentences.join(' ');
+}
+
+// Har bir harakterga mos tabiiy matn tuzamiz: yo'nalish tegi + "hmm" + nafas
+function buildSpokenText(text, charOpt, speedOpt) {
+  let t = applyPronunciationFixes(String(text || ''));
+  t = addBreaths(t, charOpt.breath || '[inhales deeply]');
+  const head = [charOpt.direction, charOpt.hmm || 'Hmm...'];
+  if (speedOpt && speedOpt.id !== 'normal' && charOpt.pace && charOpt.pace[speedOpt.id]) {
+    head.push(charOpt.pace[speedOpt.id]);
+  }
+  return head.filter(Boolean).join(' ') + ' ' + t;
+}
+
 async function elevenTTS(text, userSettings) {
   const gender = GENDERS.find((g) => g.id === userSettings.gender) || GENDERS[1];
   const speedOpt = SPEEDS.find((s) => s.id === userSettings.speed) || SPEEDS[1];
   const charOpt = CHARACTERS.find((c) => c.id === userSettings.character) || CHARACTERS[0];
   const voiceId = gender.voiceId || VOICE_ID;
-  const spokenText = (charOpt.tag ? charOpt.tag + ' ' : '') + applyPronunciationFixes(text);
+  const isV4 = MODEL_ID === 'eleven_v4' || MODEL_ID === 'eleven_v4_turbo';
+  // v4 da tezlik va uslub regulyatorlari yo'q: tezlikni audio teg orqali beramiz
+  const spokenText = isV4
+    ? buildSpokenText(text, charOpt, speedOpt)
+    : (charOpt.tag ? charOpt.tag + ' ' : '') + text;
 
   const url = `https://api.elevenlabs.io/v1/text-to-speech/${voiceId}?output_format=opus_48000_128`;
   const headers = {
@@ -217,31 +314,32 @@ async function elevenTTS(text, userSettings) {
     Accept: 'audio/ogg',
   };
 
-  const makeBody = (withLang) => JSON.stringify({
-    text: spokenText,
-    model_id: MODEL_ID,
-    voice_settings: { speed: speedOpt.speed },
-    ...(withLang && LANGUAGE_CODE ? { language_code: LANGUAGE_CODE } : {}),
-  });
+  console.log('TTS:', voiceId, MODEL_ID, gender.id, charOpt.id, speedOpt.id, 'belgi:', spokenText.length);
 
-  let res = await fetch(url, { method: 'POST', headers, body: makeBody(true) });
-  // Model til kodini qo'llamasa yoki tezlikni qabul qilmasa, mos variant bilan qayta urinamiz
-  if (res.status === 400) {
+  const payload = { text: spokenText, model_id: MODEL_ID };
+  payload.voice_settings = isV4
+    ? { stability: charOpt.stability, similarity_boost: charOpt.similarity }
+    : { speed: speedOpt.speed, stability: charOpt.stability, similarity_boost: charOpt.similarity, style: 0.35 };
+  if (LANGUAGE_CODE) payload.language_code = LANGUAGE_CODE;
+
+  // Model qabul qilmagan maydonni olib tashlab, qayta urinamiz
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(payload) });
+    if (res.ok) return Buffer.from(await res.arrayBuffer());
     const err = await res.text().catch(() => '');
-    if (/language_code/.test(err)) {
-      res = await fetch(url, { method: 'POST', headers, body: makeBody(false) });
-    } else if (/speed/i.test(err)) {
-      const noSpeed = JSON.stringify({ text: spokenText, model_id: MODEL_ID, ...(LANGUAGE_CODE ? { language_code: LANGUAGE_CODE } : {}) });
-      res = await fetch(url, { method: 'POST', headers, body: noSpeed });
-    } else {
-      throw new Error(`ElevenLabs ${res.status}: ${err.slice(0, 200)}`);
+    let dropped = false;
+    const vs = payload.voice_settings;
+    if (res.status === 400) {
+      if (payload.language_code && /language_code/i.test(err)) { delete payload.language_code; dropped = true; }
+      if (vs && 'speed' in vs && /speed/i.test(err)) { delete vs.speed; dropped = true; }
+      if (vs && 'stability' in vs && /stability/i.test(err)) { delete vs.stability; dropped = true; }
+      if (vs && 'similarity_boost' in vs && /similarity/i.test(err)) { delete vs.similarity_boost; dropped = true; }
+      if (vs && 'style' in vs && /style/i.test(err)) { delete vs.style; dropped = true; }
+      if (!dropped && vs && Object.keys(vs).length) { delete payload.voice_settings; dropped = true; }
     }
+    if (!dropped) throw new Error(`ElevenLabs ${res.status}: ${err.slice(0, 200)}`);
   }
-  if (!res.ok) {
-    const err = await res.text().catch(() => '');
-    throw new Error(`ElevenLabs ${res.status}: ${err.slice(0, 200)}`);
-  }
-  return Buffer.from(await res.arrayBuffer());
+  throw new Error('ElevenLabs: so\'rov qabul qilinmadi');
 }
 
 async function textToSpeech(text, chatId) {
