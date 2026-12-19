@@ -41,6 +41,7 @@ const fbPending = new Map(); // chatId -> 'taklif' | 'murojaat'
 const BTN_SPEED = '🎚 Ovoz tezligi';
 const BTN_VOICES = '🗣 Ovozlar';
 const BTN_CHARACTER = '🎭 Harakter';
+const BTN_FORMAT = '📁 Format';
 const BTN_BACK = '⬅️ Ortga';
 
 const CHECK = '✅ ';
@@ -49,6 +50,12 @@ const SPEEDS = [
   { id: 'slow', label: '🐢 Sekin', speed: 0.85 },
   { id: 'normal', label: '▶️ Odatiy', speed: 1.0 },
   { id: 'fast', label: '⚡ Tez', speed: 1.15 },
+];
+
+// TTS natijasi qanday yuboriladi: MP3 fayl yoki Telegram ovozli xabari
+const FORMATS = [
+  { id: 'mp3', label: '🎵 MP3' },
+  { id: 'voice', label: '🎙 Ovozli xabar' },
 ];
 
 // Ovozlar: har biri alohida ism, ElevenLabs ovozi va tabiiy yo'nalish tegi bilan
@@ -215,7 +222,7 @@ const CHARACTERS = [
   },
 ];
 
-const DEFAULTS = { speed: 'normal', voice: 'dilnoza', character: 'normal' };
+const DEFAULTS = { speed: 'normal', voice: 'dilnoza', character: 'normal', format: 'voice' };
 
 // Eski sozlamalardagi "gender" ni yangi "voice" ga o'giradi
 function normalizeSettings(s) {
@@ -225,6 +232,7 @@ function normalizeSettings(s) {
   }
   if (!SPEEDS.some((x) => x.id === out.speed)) out.speed = DEFAULTS.speed;
   if (!CHARACTERS.some((c) => c.id === out.character)) out.character = DEFAULTS.character;
+  if (!FORMATS.some((f) => f.id === out.format)) out.format = DEFAULTS.format;
   delete out.gender;
   return out;
 }
@@ -242,7 +250,7 @@ function mainKeyboardFor(chatId) {
 
 const settingsKeyboard = kb([
   [{ text: BTN_SPEED }, { text: BTN_VOICES }],
-  [{ text: BTN_CHARACTER }],
+  [{ text: BTN_CHARACTER }, { text: BTN_FORMAT }],
   [{ text: BTN_BACK }],
 ]);
 
@@ -286,7 +294,9 @@ function saveSettings() {
 function getSettings(chatId) {
   if (!settings.has(chatId)) settings.set(chatId, { ...DEFAULTS });
   const s = settings.get(chatId);
-  if (!VOICES.some((v) => v.id === s.voice)) settings.set(chatId, normalizeSettings(s));
+  if (!VOICES.some((v) => v.id === s.voice) || !FORMATS.some((f) => f.id === s.format)) {
+    settings.set(chatId, normalizeSettings(s));
+  }
   return settings.get(chatId);
 }
 
@@ -432,11 +442,13 @@ async function elevenTTS(text, userSettings) {
     ? buildSpokenText(text, charOpt, speedOpt, voiceOpt)
     : text;
 
-  const url = `https://api.elevenlabs.io/v1/text-to-speech/${voiceId}?output_format=opus_48000_128`;
+  const wantMp3 = st.format === 'mp3';
+  const outputFormat = wantMp3 ? 'mp3_44100_128' : 'opus_48000_128';
+  const url = `https://api.elevenlabs.io/v1/text-to-speech/${voiceId}?output_format=${outputFormat}`;
   const headers = {
     'xi-api-key': ELEVEN_KEY,
     'Content-Type': 'application/json',
-    Accept: 'audio/ogg',
+    Accept: wantMp3 ? 'audio/mpeg' : 'audio/ogg',
   };
 
   console.log('TTS:', voiceId, MODEL_ID, voiceOpt.id, charOpt.id, speedOpt.id, 'belgi:', spokenText.length);
@@ -490,6 +502,15 @@ function speedMenu(chatId) {
 function characterMenu(chatId) {
   const s = getSettings(chatId);
   return bot.sendMessage(chatId, 'Harakterni tanlang:', optionsKeyboard(CHARACTERS, s.character));
+}
+
+function formatMenu(chatId) {
+  const s = getSettings(chatId);
+  return bot.sendMessage(
+    chatId,
+    'Ovoz qanday formatda kelsin? Tugmadan tanlang:',
+    optionsKeyboard(FORMATS, s.format)
+  );
 }
 
 function voicesKeyboard(selectedId) {
@@ -2054,7 +2075,7 @@ const isBlocked = (id) => blockedUsers.has(Number(id));
 const isExempt = (id) => isSuper(id) || admins.has(Number(id)) || exemptUsers.has(Number(id));
 
 function settingsKeyboardFor(chatId) {
-  const rows = [[{ text: BTN_SPEED }, { text: BTN_VOICES }], [{ text: BTN_CHARACTER }]];
+  const rows = [[{ text: BTN_SPEED }, { text: BTN_VOICES }], [{ text: BTN_CHARACTER }, { text: BTN_FORMAT }]];
   rows.push([{ text: BTN_BACK }]);
   return kb(rows);
 }
@@ -2776,7 +2797,7 @@ async function handleAdminCallback(chatId, data, msg, answer) {
       await answer({ text: '⏳ Ovoz tayyorlanmoqda...' });
       try {
         const st = normalizeSettings(item.s || {});
-        const audio = await elevenTTS(item.text, st);
+        const audio = await elevenTTS(item.text, { ...st, format: 'voice' });
         const u = users.get(uid);
         await bot.sendMessage(
           chatId,
@@ -3008,7 +3029,7 @@ bot.onText(/^\/start/, async (msg) => {
     chatId,
     'Salom! Quyidagi tugmalardan birini tanlang:\n\n' +
       `${BTN_TTS} — matnni ovozli xabarga aylantirish\n` +
-      `${BTN_SETTINGS} — ovoz tezligi, jinsi va harakterini sozlash\n` +
+      `${BTN_SETTINGS} — ovoz, tezlik, harakter va formatni sozlash\n` +
       `${BTN_FEEDBACK} — taklif yoki murojaat yuborish` +
       (isAdmin(chatId) ? `\n${BTN_ADMIN} — admin panel` : '') +
       '\n\nShuningdek, tugma bosmasdan musiqa nomi yoki ijrochi nomini yozsangiz — men uni topib beraman.',
@@ -3112,8 +3133,14 @@ bot.on('message', async (msg) => {
     return;
   }
 
+  if (raw === BTN_FORMAT) {
+    mode.set(chatId, 'format');
+    await formatMenu(chatId);
+    return;
+  }
+
   if (raw === BTN_BACK) {
-    if (curMode === 'speed' || curMode === 'voice' || curMode === 'character') {
+    if (curMode === 'speed' || curMode === 'voice' || curMode === 'character' || curMode === 'format') {
       await showSettingsMenu(chatId);
     } else {
       mode.set(chatId, 'main');
@@ -3163,6 +3190,19 @@ bot.on('message', async (msg) => {
     }
   }
 
+  // --- Format tanlash ---
+  if (curMode === 'format') {
+    const opt = FORMATS.find((f) => f.label === text);
+    if (opt) {
+      const s = getSettings(chatId);
+      s.format = opt.id;
+      saveSettings();
+      await bot.sendMessage(chatId, `${CHECK}Format: ${opt.label}`);
+      await formatMenu(chatId);
+      return;
+    }
+  }
+
   // --- Matnni ovozga aylantirish ---
   // Har bir matn uchun avval «🎤 Matndan ovozga» tugmasi bosilgan bo'lishi kerak
   if (curMode === 'tts' && Date.now() - (ttsAt.get(chatId) || 0) <= TTS_WINDOW_MS) {
@@ -3175,16 +3215,25 @@ bot.on('message', async (msg) => {
       addHistory(chatId, {
         t: Date.now(),
         text: raw,
-        s: { speed: stNow.speed, voice: stNow.voice, character: stNow.character },
+        s: { speed: stNow.speed, voice: stNow.voice, character: stNow.character, format: stNow.format },
       });
       scheduleSave();
       await bot.deleteMessage(chatId, wait.message_id).catch(() => {});
-      await bot.sendVoice(
-        chatId,
-        audio,
-        { filename: 'ovoz.ogg' },
-        { contentType: 'audio/ogg', reply_markup: mainKeyboardFor(chatId).reply_markup }
-      );
+      if (stNow.format === 'mp3') {
+        await bot.sendAudio(
+          chatId,
+          audio,
+          { filename: 'ovoz.mp3', title: 'Ovoz', reply_markup: mainKeyboardFor(chatId).reply_markup },
+          { filename: 'ovoz.mp3', contentType: 'audio/mpeg' }
+        );
+      } else {
+        await bot.sendVoice(
+          chatId,
+          audio,
+          { filename: 'ovoz.ogg' },
+          { contentType: 'audio/ogg', reply_markup: mainKeyboardFor(chatId).reply_markup }
+        );
+      }
       await bot.sendMessage(
         chatId,
         `Yana ovoz kerak bo'lsa, avval «${BTN_TTS}» tugmasini bosing.`
