@@ -68,7 +68,11 @@ function kb(rows) {
   return { reply_markup: { keyboard: rows, resize_keyboard: true } };
 }
 
-const mainKeyboard = kb([[{ text: BTN_TTS }], [{ text: BTN_SETTINGS }]]);
+function mainKeyboardFor(chatId) {
+  const rows = [[{ text: BTN_TTS }], [{ text: BTN_SETTINGS }]];
+  if (isAdmin(chatId)) rows.push([{ text: BTN_ADMIN }]);
+  return kb(rows);
+}
 
 const settingsKeyboard = kb([
   [{ text: BTN_SPEED }, { text: BTN_GENDER }],
@@ -435,7 +439,7 @@ async function downloadInstagram(chatId, url) {
         try {
           const buf = await sendIgByUrl(chatId, list[i]);
           const filename = list.length > 1 ? `video-${i + 1}.mp4` : 'video.mp4';
-          const opts = i === list.length - 1 ? { reply_markup: mainKeyboard.reply_markup } : {};
+          const opts = i === list.length - 1 ? { reply_markup: mainKeyboardFor(chatId).reply_markup } : {};
           await bot.sendVideo(chatId, buf, opts, { filename });
           sent = true;
         } catch (e) {
@@ -476,9 +480,9 @@ async function downloadInstagram(chatId, url) {
     await bot.deleteMessage(chatId, wait.message_id).catch(() => {});
     const isVideo = /\.(mp4|mov|webm|mkv)$/i.test(file);
     if (isVideo) {
-      await bot.sendVideo(chatId, fs.createReadStream(fullPath), { reply_markup: mainKeyboard.reply_markup }, { filename: file });
+      await bot.sendVideo(chatId, fs.createReadStream(fullPath), { reply_markup: mainKeyboardFor(chatId).reply_markup }, { filename: file });
     } else {
-      await bot.sendDocument(chatId, fs.createReadStream(fullPath), { reply_markup: mainKeyboard.reply_markup }, { filename: file });
+      await bot.sendDocument(chatId, fs.createReadStream(fullPath), { reply_markup: mainKeyboardFor(chatId).reply_markup }, { filename: file });
     }
   } catch (e) {
     console.error('Instagram xato:', e.message);
@@ -1396,12 +1400,12 @@ async function downloadMusic(chatId, item) {
           title: item.title.slice(0, 64),
           performer: (item.uploader || '').slice(0, 64),
           duration: Math.round(item.duration || 0),
-          reply_markup: mainKeyboard.reply_markup,
+          reply_markup: mainKeyboardFor(chatId).reply_markup,
         },
         { filename: file, contentType: ext === 'mp3' ? 'audio/mpeg' : 'audio/mp4' }
       );
     } else {
-      await bot.sendDocument(chatId, buf, { reply_markup: mainKeyboard.reply_markup }, { filename: file });
+      await bot.sendDocument(chatId, buf, { reply_markup: mainKeyboardFor(chatId).reply_markup }, { filename: file });
     }
     console.log('Audio yuborildi:', item.id, `${Date.now() - tSend}ms`);
   } catch (e) {
@@ -1541,7 +1545,6 @@ const isExempt = (id) => isSuper(id) || admins.has(Number(id)) || exemptUsers.ha
 
 function settingsKeyboardFor(chatId) {
   const rows = [[{ text: BTN_SPEED }, { text: BTN_GENDER }], [{ text: BTN_CHARACTER }]];
-  if (isAdmin(chatId)) rows.push([{ text: BTN_ADMIN }]);
   rows.push([{ text: BTN_BACK }]);
   return kb(rows);
 }
@@ -1794,18 +1797,25 @@ async function checkSubscribed(userId) {
   return true;
 }
 
+function subChannelRows() {
+  return channels
+    .filter((c) => /^https?:\/\//i.test(c.link || ''))
+    .map((c) => [{ text: c.title || c.link, url: c.link }]);
+}
+
+function subKeyboard() {
+  const rows = subChannelRows();
+  rows.push([{ text: '✅ Tekshirish', callback_data: 'subchk' }]);
+  return { inline_keyboard: rows };
+}
+
 async function sendSubscriptionPrompt(chatId) {
   const left = subscribedOnce.has(Number(chatId));
   let text = left
     ? '❌ Kechirasiz, siz bizning kanaldan tark etdingiz. Iltimos, qaytadan obuna bo\'ling.\n\n'
-    : '📌 Botdan foydalanish uchun quyidagi kanal(lar)ga obuna bo\'ling:\n\n';
-  channels.forEach((c, i) => {
-    text += `${i + 1}. ${c.title} — ${c.link}\n`;
-  });
-  text += '\nObuna bo\'lgach «✅ Tekshirish» tugmasini bosing va ishingizni davom ettiring.';
-  await bot
-    .sendMessage(chatId, text, { reply_markup: { inline_keyboard: [[{ text: '✅ Tekshirish', callback_data: 'subchk' }]] } })
-    .catch(() => {});
+    : '📌 Botdan foydalanish uchun quyidagi kanal(lar)ga obuna bo\'ling.\n\n';
+  text += 'Kanal tugmasini bosing va unga obuna bo\'ling. So\'ng «✅ Tekshirish» tugmasini bosing.';
+  await bot.sendMessage(chatId, text, { reply_markup: subKeyboard() }).catch(() => {});
 }
 
 async function handleSubCheck(chatId, msg, answer) {
@@ -1839,7 +1849,7 @@ async function handleSubCheck(chatId, msg, answer) {
     await bot.editMessageText(t, {
       chat_id: chatId,
       message_id: msg.message_id,
-      reply_markup: { inline_keyboard: [[{ text: '✅ Tekshirish', callback_data: 'subchk' }]] },
+      reply_markup: subKeyboard(),
     }).catch(() => {});
   }
 }
@@ -1887,8 +1897,13 @@ async function handleAdminInput(msg, chatId, raw, text) {
   try {
     if (curMode === 'admin') {
       if (raw === BTN_BACK) {
-        await showSettingsMenu(chatId);
+        mode.set(chatId, 'main');
+        await bot.sendMessage(chatId, 'Bosh menyu. Tugmalardan birini tanlang:', mainKeyboardFor(chatId));
         return true;
+      }
+      if (raw === BTN_SETTINGS || raw === BTN_TTS) {
+        mode.set(chatId, 'main');
+        return false;
       }
       if (raw === BTN_USERS) {
         if (!hasPerm(chatId, 'users')) { await bot.sendMessage(chatId, NO_PERM_TEXT); return true; }
@@ -2149,7 +2164,8 @@ async function handleAdminCallback(chatId, data, msg, answer) {
           return true;
         }
         const title = chat.title || p.link;
-        channels.push({ ref: p.ref, link: p.link, title });
+        const link = /^https?:\/\//i.test(p.link) ? p.link : (chat.username ? 'https://t.me/' + chat.username : p.link);
+        channels.push({ ref: p.ref, link, title });
         pendingChannels.delete(chatId);
         saveData();
         await edit(`✅ Majburiy obuna qo\'shildi: ${title}`, []);
@@ -2231,9 +2247,10 @@ bot.onText(/^\/start/, async (msg) => {
     chatId,
     'Salom! Quyidagi tugmalardan birini tanlang:\n\n' +
       `${BTN_TTS} — matnni ovozli xabarga aylantirish\n` +
-      `${BTN_SETTINGS} — ovoz tezligi, jinsi va harakterini sozlash\n\n` +
-      'Shuningdek, tugma bosmasdan musiqa nomi yoki ijrochi nomini yozsangiz — men uni topib beraman.',
-    mainKeyboard
+      `${BTN_SETTINGS} — ovoz tezligi, jinsi va harakterini sozlash` +
+      (isAdmin(chatId) ? `\n${BTN_ADMIN} — admin panel` : '') +
+      '\n\nShuningdek, tugma bosmasdan musiqa nomi yoki ijrochi nomini yozsangiz — men uni topib beraman.',
+    mainKeyboardFor(chatId)
   );
 });
 
@@ -2266,7 +2283,7 @@ bot.on('message', async (msg) => {
   if (raw === BTN_TTS) {
     mode.set(chatId, 'tts');
     ttsAt.set(chatId, Date.now());
-    await bot.sendMessage(chatId, 'Matni yozing, men uni ovozga aylantirib beraman.', mainKeyboard);
+    await bot.sendMessage(chatId, 'Matni yozing, men uni ovozga aylantirib beraman.', mainKeyboardFor(chatId));
     return;
   }
 
@@ -2300,7 +2317,7 @@ bot.on('message', async (msg) => {
     } else {
       mode.set(chatId, 'main');
       ttsAt.delete(chatId);
-      await bot.sendMessage(chatId, 'Bosh menyu. Tugmalardan birini tanlang:', mainKeyboard);
+      await bot.sendMessage(chatId, 'Bosh menyu. Tugmalardan birini tanlang:', mainKeyboardFor(chatId));
     }
     return;
   }
@@ -2357,7 +2374,7 @@ bot.on('message', async (msg) => {
         chatId,
         audio,
         { filename: 'ovoz.ogg' },
-        { contentType: 'audio/ogg', reply_markup: mainKeyboard.reply_markup }
+        { contentType: 'audio/ogg', reply_markup: mainKeyboardFor(chatId).reply_markup }
       );
       await bot.sendMessage(
         chatId,
