@@ -1526,6 +1526,7 @@ const SUPER_ADMIN = 9066253698;
 const DATA_FILE = path.join(__dirname, 'data.json');
 const BTN_ADMIN = '🛠 Admin';
 const BTN_USERS = '👥 Foydalanuvchilar';
+const BTN_STATS = '📊 Statistika';
 const BTN_PERMS = '🛡 Admin ruxsatlari';
 const BTN_MSG = '✉️ Xabar yozish';
 const BTN_BCAST = '📢 Barchaga e\'lon';
@@ -1536,6 +1537,7 @@ const USERS_PAGE = 10;
 
 const PERMS = [
   { id: 'users', label: '👥 Foydalanuvchilar bilan ishlash' },
+  { id: 'stats', label: '📊 Statistika' },
   { id: 'permissions', label: '🛡 Admin ruxsatlarini boshqarish' },
   { id: 'message', label: '✉️ Foydalanuvchiga xabar yozish' },
   { id: 'broadcast', label: '📢 Barchaga e\'lon yuborish' },
@@ -1551,45 +1553,282 @@ const channels = []; // { ref, link, title }
 const subscribedOnce = new Set();
 const pendingChannels = new Map(); // chatId -> { ref, link }
 const adminMsgTarget = new Map(); // chatId -> target user id
+const leftUsers = new Set(); // botni bloklagan yoki tark etgan foydalanuvchilar
+const events = []; // { t, id, type: 'in' | 'out', reason }
+const history = new Map(); // id -> [{ t, text, s: { speed, gender, character } }]
+const HISTORY_MAX = 200;
+const EVENTS_MAX = 3000;
+const TEXTS_PAGE = 8;
+
+// Statistika tizimi qo'shilishidan oldingi foydalanuvchilar va ularning matnlari
+// (Render loglaridan va eski bot.log dan tiklandi)
+const LEGACY_USERS = {
+  9066253698: {
+    id: 9066253698,
+    first_name: 'makhsudov',
+    username: 'makhsudovlvl',
+    firstSeen: Date.parse('2026-12-17T11:36:00Z'),
+    lastSeen: Date.parse('2026-12-19T04:22:46Z'),
+  },
+  1782196353: {
+    id: 1782196353,
+    first_name: 'GAMEZONE',
+    username: 'GameZoneNamangan',
+    firstSeen: Date.parse('2026-12-19T01:35:55Z'),
+    lastSeen: Date.parse('2026-12-19T01:40:07Z'),
+  },
+  5975925545: {
+    id: 5975925545,
+    first_name: 'ㅤ 𝑨𝒍𝒊 ',
+    username: 'Toxirjonov_Javohir',
+    firstSeen: Date.parse('2026-12-19T04:17:56Z'),
+    lastSeen: Date.parse('2026-12-19T04:17:56Z'),
+  },
+};
+const LEGACY_EVENTS = [
+  { t: Date.parse('2026-12-17T11:36:00Z'), id: 9066253698, type: 'in', reason: 'yangi' },
+  { t: Date.parse('2026-12-19T01:35:55Z'), id: 1782196353, type: 'in', reason: 'yangi' },
+  { t: Date.parse('2026-12-19T04:17:56Z'), id: 5975925545, type: 'in', reason: 'yangi' },
+];
+const LEGACY_HISTORY = {
+  9066253698: [
+    {
+      t: Date.parse('2026-12-17T15:57:18Z'),
+      text: 'Bilasan shu paytgacha qiz bolani uyida utirish bulsa qushilm',
+      s: { speed: 'normal', gender: 'female', character: 'kind' },
+    },
+    {
+      t: Date.parse('2026-12-19T04:22:46Z'),
+      text: 'instadan vd yukledi musiqa nomi musiqachi ismi bilan musiqal',
+      s: { speed: 'normal', gender: 'female', character: 'normal' },
+    },
+  ],
+};
+
+// ---------- Bulutli saqlash (GitHub private repo) ----------
+// Render bepul tarifida disk o'chib ketadi. Shuning uchun ma'lumotlar Maxfiy GitHub repoga
+// saqlanadi va bot ishga tushganda u yerdan tiklanadi.
+const GH_DATA_TOKEN = process.env.DATA_GH_TOKEN || '';
+const GH_DATA_REPO = process.env.DATA_GH_REPO || 'dachaalihon93-pixel/uz-voice-music-bot-data';
+const GH_DATA_PATH = process.env.DATA_GH_PATH || 'data.json';
+let ghSha = null;
+let ghBusy = false;
+let ghDirty = false;
+let ghTimer = null;
+let ghRetryTimer = null;
+
+function mergeUser(id, v) {
+  id = Number(id);
+  if (!id || !v) return;
+  const cur = users.get(id);
+  const first = Number(v.firstSeen) || Date.now();
+  const last = Number(v.lastSeen) || first;
+  if (!cur) {
+    users.set(id, { ...v, id, firstSeen: first, lastSeen: last });
+    return;
+  }
+  cur.firstSeen = Math.min(cur.firstSeen || first, first);
+  if (last >= (cur.lastSeen || 0)) {
+    cur.lastSeen = last;
+    if (v.first_name) cur.first_name = v.first_name;
+    if (v.username !== undefined) cur.username = v.username;
+  }
+}
+
+function addEvent(ev) {
+  if (!ev || !ev.id || !ev.t || !ev.type) return;
+  const key = `${ev.t}|${ev.id}|${ev.type}`;
+  if (events.some((e) => `${e.t}|${e.id}|${e.type}` === key)) return;
+  events.push({ t: Number(ev.t), id: Number(ev.id), type: ev.type, reason: ev.reason || '' });
+  events.sort((a, b) => a.t - b.t);
+  if (events.length > EVENTS_MAX) events.splice(0, events.length - EVENTS_MAX);
+}
+
+function addHistory(id, entry) {
+  id = Number(id);
+  if (!id || !entry || !entry.text) return;
+  const arr = history.get(id) || [];
+  const key = `${entry.t}|${entry.text}`;
+  if (!arr.some((x) => `${x.t}|${x.text}` === key)) {
+    arr.push({ t: Number(entry.t) || Date.now(), text: String(entry.text), s: entry.s || null });
+    arr.sort((a, b) => a.t - b.t);
+    if (arr.length > HISTORY_MAX) arr.splice(0, arr.length - HISTORY_MAX);
+    history.set(id, arr);
+  }
+}
+
+function applyData(d) {
+  if (!d || typeof d !== 'object') return;
+  for (const [k, v] of Object.entries(d.users || {})) mergeUser(k, v);
+  for (const id of d.blocked || []) blockedUsers.add(Number(id));
+  for (const [k, v] of Object.entries(d.admins || {})) {
+    const id = Number(k);
+    const cur = admins.get(id);
+    const perms = v && v.perms ? { ...v.perms } : {};
+    admins.set(id, { perms: { ...(cur ? cur.perms : {}), ...perms } });
+  }
+  for (const id of d.exempt || []) exemptUsers.add(Number(id));
+  for (const c of d.channels || []) {
+    if (c && c.ref && !channels.some((x) => x.ref.toLowerCase() === c.ref.toLowerCase())) channels.push(c);
+  }
+  for (const id of d.subscribedOnce || []) subscribedOnce.add(Number(id));
+  for (const id of d.left || []) leftUsers.add(Number(id));
+  for (const e of d.events || []) addEvent(e);
+  for (const [k, arr] of Object.entries(d.texts || {})) {
+    for (const h of arr || []) addHistory(k, h);
+  }
+}
+
+function applyLegacy() {
+  for (const [id, u] of Object.entries(LEGACY_USERS)) mergeUser(id, u);
+  for (const e of LEGACY_EVENTS) addEvent(e);
+  for (const [id, arr] of Object.entries(LEGACY_HISTORY)) for (const h of arr) addHistory(id, h);
+}
+
+function fixAdmins() {
+  // Bosh admin hech qachon bloklanmaydi va adminlar ro'yxatidan chiqmaydi
+  blockedUsers.delete(SUPER_ADMIN);
+  admins.delete(SUPER_ADMIN);
+  // Eski adminlarda 'stats' ruxsati bo'lmasa, uni foydalanuvchilar ruxsatidan olamiz
+  for (const a of admins.values()) {
+    if (a.perms && a.perms.stats === undefined) a.perms.stats = a.perms.users !== false;
+  }
+}
 
 function loadData() {
   try {
-    if (!fs.existsSync(DATA_FILE)) return;
-    const d = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
-    for (const [k, v] of Object.entries(d.users || {})) users.set(Number(k), { ...v, id: Number(k) });
-    for (const id of d.blocked || []) blockedUsers.add(Number(id));
-    for (const [k, v] of Object.entries(d.admins || {})) admins.set(Number(k), { perms: { ...(v.perms || {}) } });
-    for (const id of d.exempt || []) exemptUsers.add(Number(id));
-    for (const c of d.channels || []) if (c && c.ref) channels.push(c);
-    for (const id of d.subscribedOnce || []) subscribedOnce.add(Number(id));
-    // Bosh admin hech qachon bloklanmaydi va adminlar ro'yxatidan chiqmaydi
-    blockedUsers.delete(SUPER_ADMIN);
-    admins.delete(SUPER_ADMIN);
+    if (fs.existsSync(DATA_FILE)) applyData(JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')));
   } catch (e) {
     console.error('data.json o\'qilmadi:', e.message);
+  }
+  applyLegacy();
+  fixAdmins();
+}
+
+function dataObject() {
+  return {
+    users: Object.fromEntries(users),
+    blocked: [...blockedUsers],
+    admins: Object.fromEntries(admins),
+    exempt: [...exemptUsers],
+    channels,
+    subscribedOnce: [...subscribedOnce],
+    left: [...leftUsers],
+    events,
+    texts: Object.fromEntries(history),
+  };
+}
+
+function saveLocal() {
+  try {
+    fs.writeFileSync(DATA_FILE, JSON.stringify(dataObject(), null, 1));
+  } catch (e) {
+    console.error('data.json yozilmadi:', e.message);
   }
 }
 
 function saveData() {
-  try {
-    fs.writeFileSync(
-      DATA_FILE,
-      JSON.stringify(
-        {
-          users: Object.fromEntries(users),
-          blocked: [...blockedUsers],
-          admins: Object.fromEntries(admins),
-          exempt: [...exemptUsers],
-          channels,
-          subscribedOnce: [...subscribedOnce],
-        },
-        null,
-        1
-      )
-    );
-  } catch (e) {
-    console.error('data.json yozilmadi:', e.message);
+  saveLocal();
+  scheduleGhPush();
+}
+
+async function ghPull() {
+  if (!GH_DATA_TOKEN) return null;
+  const res = await fetch(`https://api.github.com/repos/${GH_DATA_REPO}/contents/${GH_DATA_PATH}`, {
+    headers: {
+      Authorization: `Bearer ${GH_DATA_TOKEN}`,
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'uz-voice-bot',
+    },
+  });
+  if (res.status === 404) {
+    ghSha = null;
+    return null;
   }
+  if (!res.ok) throw new Error(`GitHub ${res.status}`);
+  const j = await res.json();
+  ghSha = j.sha || null;
+  return JSON.parse(Buffer.from(j.content || '', 'base64').toString('utf8'));
+}
+
+async function ghPush() {
+  if (!GH_DATA_TOKEN || !fs.existsSync(DATA_FILE)) return;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const payload = {
+      message: `Bot ma'lumotlari ${new Date().toISOString().slice(0, 19)}Z`,
+      content: fs.readFileSync(DATA_FILE).toString('base64'),
+    };
+    if (ghSha) payload.sha = ghSha;
+    const res = await fetch(`https://api.github.com/repos/${GH_DATA_REPO}/contents/${GH_DATA_PATH}`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${GH_DATA_TOKEN}`,
+        Accept: 'application/vnd.github+json',
+        'Content-Type': 'application/json',
+        'User-Agent': 'uz-voice-bot',
+      },
+      body: JSON.stringify(payload),
+    });
+    if (res.ok) {
+      const j = await res.json();
+      if (j && j.content && j.content.sha) ghSha = j.content.sha;
+      return;
+    }
+    const txt = await res.text().catch(() => '');
+    if ((res.status === 409 || res.status === 422) && attempt === 0) {
+      try { await ghPull(); } catch (e) { /* keyingi urinishda xato qaytadi */ }
+      continue;
+    }
+    throw new Error(`GitHub ${res.status} ${txt.slice(0, 120)}`);
+  }
+}
+
+function scheduleGhPush(delay = 3000) {
+  if (!GH_DATA_TOKEN) return;
+  if (ghTimer) clearTimeout(ghTimer);
+  ghTimer = setTimeout(() => {
+    ghTimer = null;
+    ghSync();
+  }, delay);
+}
+
+async function ghSync() {
+  if (ghBusy) {
+    ghDirty = true;
+    return;
+  }
+  ghBusy = true;
+  try {
+    await ghPush();
+    ghDirty = false;
+  } catch (e) {
+    console.error('Bulutga saqlash xato:', e.message);
+    ghDirty = true;
+    if (!ghRetryTimer) {
+      ghRetryTimer = setTimeout(() => {
+        ghRetryTimer = null;
+        ghSync();
+      }, 30000);
+    }
+  } finally {
+    ghBusy = false;
+    if (ghDirty && !ghTimer && !ghRetryTimer) scheduleGhPush(1000);
+  }
+}
+
+async function initCloud() {
+  if (!GH_DATA_TOKEN) return;
+  try {
+    const remote = await ghPull();
+    if (remote) {
+      applyData(remote);
+      fixAdmins();
+      console.log('Bulutdan ma\'lumot olindi:', users.size, 'foydalanuvchi');
+    }
+  } catch (e) {
+    console.error('Bulutdan yuklash xato:', e.message);
+  }
+  saveData();
 }
 
 loadData();
@@ -1606,26 +1845,61 @@ function registerUser(u) {
   if (!u || !u.id || u.is_bot) return;
   const id = Number(u.id);
   const cur = users.get(id);
+  const now = Date.now();
   if (!cur) {
     users.set(id, {
       id,
       first_name: u.first_name || '',
       username: u.username || '',
-      firstSeen: Date.now(),
-      lastSeen: Date.now(),
+      firstSeen: now,
+      lastSeen: now,
     });
+    addEvent({ t: now, id, type: 'in', reason: 'yangi' });
     scheduleSave();
     return;
   }
-  cur.lastSeen = Date.now();
+  cur.lastSeen = now;
+  let changed = false;
+  if (leftUsers.has(id)) {
+    leftUsers.delete(id);
+    addEvent({ t: now, id, type: 'in', reason: 'qaytdi' });
+    changed = true;
+  }
   const fn = u.first_name || '';
   const un = u.username || '';
   if (fn !== cur.first_name || un !== (cur.username || '')) {
     cur.first_name = fn;
     cur.username = un;
-    scheduleSave();
+    changed = true;
   }
+  if (changed) scheduleSave();
 }
+
+function markLeft(id, reason) {
+  id = Number(id);
+  if (!users.has(id) || leftUsers.has(id)) return;
+  leftUsers.add(id);
+  addEvent({ t: Date.now(), id, type: 'out', reason: reason || '' });
+  scheduleSave();
+}
+
+// Foydalanuvchi botni bloklaganini xato orqali aniqlaymiz (403 Forbidden)
+const origBotRequest = bot._request.bind(bot);
+bot._request = async (path, options = {}) => {
+  try {
+    return await origBotRequest(path, options);
+  } catch (e) {
+    try {
+      const msg = String((e && e.message) || '');
+      const form = options && options.form;
+      const cid = form && form.chat_id != null ? Number(form.chat_id) : null;
+      if (cid && /^403\b/.test(msg) && /blocked|deactivated|kicked|chat not found/i.test(msg)) {
+        markLeft(cid, 'blocked');
+      }
+    } catch (err) { /* e'tiborsiz */ }
+    throw e;
+  }
+};
 
 function userLabel(u) {
   return (u.first_name || 'Nomsiz') + (u.username ? ` (@${u.username})` : '');
@@ -1650,6 +1924,7 @@ function settingsKeyboardFor(chatId) {
 function adminKeyboardFor(chatId) {
   const rows = [];
   if (hasPerm(chatId, 'users')) rows.push([{ text: BTN_USERS }]);
+  if (hasPerm(chatId, 'stats')) rows.push([{ text: BTN_STATS }]);
   if (hasPerm(chatId, 'permissions')) rows.push([{ text: BTN_PERMS }]);
   const comm = [];
   if (hasPerm(chatId, 'message')) comm.push({ text: BTN_MSG });
@@ -1744,6 +2019,143 @@ function userCardContent(page, idx, notice) {
   if (adminFlag) rows.push([{ text: BTN_PERMS, callback_data: `aur:${page}:${idx}` }]);
   rows.push([{ text: BTN_BACK, callback_data: `aul:aus:${page}` }]);
   return { text, rows };
+}
+
+function fmtUz(ts) {
+  if (!ts) return '—';
+  const d = new Date(Number(ts) + 5 * 60 * 60 * 1000); // O'zbekiston vaqti (UTC+5)
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getUTCDate())}.${p(d.getUTCMonth() + 1)}.${d.getUTCFullYear()} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
+}
+
+function eventLine(e) {
+  const u = users.get(Number(e.id));
+  const who = u ? userLabel(u) : `ID: ${e.id}`;
+  let mark = e.type === 'in' ? '➕ kirdi' : '➖ chiqdi';
+  if (e.type === 'in' && e.reason === 'qaytdi') mark = '🔄 qaytdi';
+  else if (e.type === 'in' && e.reason === 'yangi') mark = '🆕 yangi';
+  else if (e.type === 'out' && e.reason === 'admin') mark = '🚫 bloklandi';
+  else if (e.type === 'out' && e.reason === 'blocked') mark = '🚪 botni blokladi';
+  return `${fmtUz(e.t)} — ${mark}: ${who} (ID: ${e.id})`;
+}
+
+function totalTextsCount() {
+  let n = 0;
+  for (const arr of history.values()) n += arr.length;
+  return n;
+}
+
+function statsSummaryLines() {
+  const todayStart = Date.now() - 24 * 60 * 60 * 1000;
+  const inToday = events.filter((e) => e.type === 'in' && e.t >= todayStart).length;
+  const outToday = events.filter((e) => e.type === 'out' && e.t >= todayStart).length;
+  const totalIn = events.filter((e) => e.type === 'in').length;
+  const totalOut = events.filter((e) => e.type === 'out').length;
+  return (
+    `👥 Jami foydalanuvchilar: ${users.size} ta\n` +
+    `🆕 Kirdi (24 soat): ${inToday} ta · (jami: ${totalIn} ta)\n` +
+    `🚪 Chiqdi (24 soat): ${outToday} ta · (jami: ${totalOut} ta)\n` +
+    `🚫 Bloklangan: ${blockedUsers.size} ta\n` +
+    `🎤 Yozilgan matnlar: ${totalTextsCount()} ta\n`
+  );
+}
+
+function statsListContent(page) {
+  const all = sortedUsers();
+  const totalPages = Math.max(1, Math.ceil(all.length / USERS_PAGE));
+  page = Math.max(0, Math.min(Number(page) || 0, totalPages - 1));
+  const slice = all.slice(page * USERS_PAGE, page * USERS_PAGE + USERS_PAGE);
+  let text = `📊 Statistika\n\n${statsSummaryLines()}\n🕒 So'nggi kirdi/chiqdi:\n`;
+  const recent = events.slice(-12).reverse();
+  text += recent.length ? recent.map(eventLine).join('\n') : 'Hozircha yozuvlar yo\'q.';
+  if (!all.length) {
+    text += '\n\nFoydalanuvchilar hali yo\'q.';
+    return { text, rows: [[{ text: BTN_BACK, callback_data: 'astb' }]], page };
+  }
+  text += `\n\n👥 Foydalanuvchilar ro'yxati (${all.length} ta):\n`;
+  slice.forEach((u, i) => {
+    const n = page * USERS_PAGE + i + 1;
+    const cnt = (history.get(u.id) || []).length;
+    const tags = [];
+    if (isSuper(u.id)) tags.push('bosh admin');
+    else if (admins.has(u.id)) tags.push('admin');
+    if (blockedUsers.has(u.id)) tags.push('bloklangan');
+    if (leftUsers.has(u.id)) tags.push('chiqqan');
+    text += `${n}. ${userLabel(u)} — ID: ${u.id} · matnlar: ${cnt}${tags.length ? ' [' + tags.join(', ') + ']' : ''}\n`;
+  });
+  text += '\nMatnlar va ovozlarni ko\'rish uchun raqamni bosing:';
+  const rows = [];
+  let row = [];
+  slice.forEach((_, i) => {
+    row.push({ text: String(page * USERS_PAGE + i + 1), callback_data: `astu:${page}:${i}` });
+    if (row.length === 5) {
+      rows.push(row);
+      row = [];
+    }
+  });
+  if (row.length) rows.push(row);
+  if (totalPages > 1) {
+    rows.push([
+      { text: '⬅️', callback_data: `ast:${page - 1}` },
+      { text: `${page + 1}/${totalPages}`, callback_data: 'anoop' },
+      { text: '➡️', callback_data: `ast:${page + 1}` },
+    ]);
+  }
+  rows.push([{ text: BTN_BACK, callback_data: 'astb' }]);
+  return { text, rows, page };
+}
+
+function statsUserTextsContent(page, idx, tpage) {
+  const u = selectedUser(page, idx);
+  if (!u) return null;
+  const all = (history.get(u.id) || []).slice().reverse();
+  const totalPages = Math.max(1, Math.ceil(all.length / USERS_PAGE));
+  tpage = Math.max(0, Math.min(Number(tpage) || 0, totalPages - 1));
+  const slice = all.slice(tpage * USERS_PAGE, tpage * USERS_PAGE + USERS_PAGE);
+  const totalVoices = history.get(u.id) || [];
+  let text =
+    `👤 ${userLabel(u)}\n` +
+    `ID: ${u.id}\n` +
+    `Kirdi: ${fmtUz(u.firstSeen)}\n` +
+    `Oxirgi faollik: ${fmtUz(u.lastSeen)}\n` +
+    `Holati: ${blockedUsers.has(u.id) ? '🚫 bloklangan' : leftUsers.has(u.id) ? '🚪 chiqqan' : '✅ faol'}\n` +
+    `🎤 Yozgan matnlari: ${totalVoices.length} ta\n\n`;
+  if (!all.length) {
+    text += 'Bu foydalanuvchi hali matn yozmagan.\n';
+  } else {
+    text += 'Matn va uning ovozini olish uchun raqamni bosing:\n';
+    slice.forEach((h, i) => {
+      const n = tpage * USERS_PAGE + i + 1;
+      const t = String(h.text || '').replace(/\s+/g, ' ').trim();
+      text += `${n}. ${fmtUz(h.t)} — ${t.length > 60 ? t.slice(0, 60) + '…' : t}\n`;
+    });
+  }
+  const rows = [];
+  let row = [];
+  slice.forEach((h, i) => {
+    const gi = tpage * USERS_PAGE + i;
+    row.push({ text: String(gi + 1), callback_data: `asv:${u.id}:${tpage}:${gi}` });
+    if (row.length === 5) {
+      rows.push(row);
+      row = [];
+    }
+  });
+  if (row.length) rows.push(row);
+  if (totalPages > 1) {
+    rows.push([
+      { text: '⬅️', callback_data: `astu:${page}:${idx}:${tpage - 1}` },
+      { text: `${tpage + 1}/${totalPages}`, callback_data: 'anoop' },
+      { text: '➡️', callback_data: `astu:${page}:${idx}:${tpage + 1}` },
+    ]);
+  }
+  rows.push([{ text: BTN_BACK, callback_data: `ast:${page}` }]);
+  return { text, rows };
+}
+
+async function sendStatsList(chatId, page, hint) {
+  const c = statsListContent(page);
+  const text = hint ? `${hint}\n\n${c.text}` : c.text;
+  await bot.sendMessage(chatId, text, { reply_markup: { inline_keyboard: c.rows } });
 }
 
 function permsScreenContent(targetId, page, idx) {
@@ -2008,6 +2420,11 @@ async function handleAdminInput(msg, chatId, raw, text) {
         await sendUsersList(chatId, 0, 'Foydalanuvchini tanlash uchun raqamni bosing:', 'aus');
         return true;
       }
+      if (raw === BTN_STATS) {
+        if (!hasPerm(chatId, 'stats')) { await bot.sendMessage(chatId, NO_PERM_TEXT); return true; }
+        await sendStatsList(chatId, 0);
+        return true;
+      }
       if (raw === BTN_PERMS) {
         if (!hasPerm(chatId, 'permissions')) { await bot.sendMessage(chatId, NO_PERM_TEXT); return true; }
         await sendAdminsPermList(chatId);
@@ -2112,7 +2529,7 @@ async function handleAdminCallback(chatId, data, msg, answer) {
       })
       .catch(() => {});
   };
-  const adminTypes = ['aul', 'aus', 'aums', 'aum', 'aub', 'aua', 'aue', 'aur', 'aurx', 'apv', 'aup', 'mcok', 'mcno', 'mcd', 'mcy', 'mcdelno', 'anoop'];
+  const adminTypes = ['aul', 'aus', 'aums', 'aum', 'aub', 'aua', 'aue', 'aur', 'aurx', 'apv', 'aup', 'ast', 'astb', 'astu', 'asv', 'mcok', 'mcno', 'mcd', 'mcy', 'mcdelno', 'anoop'];
   if (!adminTypes.includes(type)) return false;
   if (type === 'anoop') { await answer(); return true; }
   const needPerm = (perm) => !hasPerm(chatId, perm);
@@ -2133,6 +2550,51 @@ async function handleAdminCallback(chatId, data, msg, answer) {
       if (!c) { await answer({ text: 'Foydalanuvchi topilmadi.' }); return true; }
       await answer();
       await edit(c.text, c.rows);
+      return true;
+    }
+    if (type === 'astb') {
+      if (needPerm('stats')) { await answer({ text: NO_PERM_TEXT }); return true; }
+      await answer();
+      await showAdminPanel(chatId);
+      return true;
+    }
+    if (type === 'ast') {
+      if (needPerm('stats')) { await answer({ text: NO_PERM_TEXT }); return true; }
+      const c = statsListContent(parts[1]);
+      await answer();
+      await edit(c.text, c.rows);
+      return true;
+    }
+    if (type === 'astu') {
+      if (needPerm('stats')) { await answer({ text: NO_PERM_TEXT }); return true; }
+      const c = statsUserTextsContent(parts[1], parts[2], parts[3] || 0);
+      if (!c) { await answer({ text: 'Foydalanuvchi topilmadi.' }); return true; }
+      await answer();
+      await edit(c.text, c.rows);
+      return true;
+    }
+    if (type === 'asv') {
+      if (needPerm('stats')) { await answer({ text: NO_PERM_TEXT }); return true; }
+      const uid = Number(parts[1]);
+      const tpage = Number(parts[2]) || 0;
+      const gi = Number(parts[3]);
+      const list = (history.get(uid) || []).slice().reverse();
+      const item = list[gi];
+      if (!item) { await answer({ text: 'Matn topilmadi.' }); return true; }
+      await answer({ text: '⏳ Ovoz tayyorlanmoqda...' });
+      try {
+        const st = { ...DEFAULTS, ...(item.s || {}) };
+        const audio = await elevenTTS(item.text, st);
+        const u = users.get(uid);
+        await bot.sendMessage(
+          chatId,
+          `📝 Matn (${u ? userLabel(u) : uid} · ${fmtUz(item.t)}):\n\n${item.text}`
+        );
+        await bot.sendVoice(chatId, audio, { filename: 'ovoz.ogg' }, { contentType: 'audio/ogg' });
+      } catch (e) {
+        console.error('Statistika ovoz xato:', e.message);
+        await bot.sendMessage(chatId, '❌ Ovozni tayyorlab bo\'lmadi. Qayta urinib ko\'ring.').catch(() => {});
+      }
       return true;
     }
     if (type === 'aums' || type === 'aum') {
@@ -2161,6 +2623,7 @@ async function handleAdminCallback(chatId, data, msg, answer) {
           toast = 'Blokdan chiqarildi';
         } else {
           blockedUsers.add(u.id);
+          addEvent({ t: Date.now(), id: u.id, type: 'out', reason: 'admin' });
           notice = '🚫 Foydalanuvchi bloklandi. Endi u botdan foydalana olmaydi.';
           toast = 'Bloklandi';
         }
@@ -2325,8 +2788,16 @@ async function handleAdminCallback(chatId, data, msg, answer) {
   return false;
 }
 
-process.on('SIGTERM', () => { saveData(); process.exit(0); });
-process.on('SIGINT', () => { saveData(); process.exit(0); });
+process.on('SIGTERM', () => {
+  saveLocal();
+  ghPush().catch(() => {}).finally(() => process.exit(0));
+  setTimeout(() => process.exit(0), 2500).unref();
+});
+process.on('SIGINT', () => {
+  saveLocal();
+  ghPush().catch(() => {}).finally(() => process.exit(0));
+  setTimeout(() => process.exit(0), 2500).unref();
+});
 
 // ---------- Buyruqlar ----------
 bot.onText(/^\/start/, async (msg) => {
@@ -2467,6 +2938,13 @@ bot.on('message', async (msg) => {
     const wait = await bot.sendMessage(chatId, '⏳ Ovoz tayyorlanmoqda...');
     try {
       const audio = await textToSpeech(raw, chatId);
+      const stNow = getSettings(chatId);
+      addHistory(chatId, {
+        t: Date.now(),
+        text: raw,
+        s: { speed: stNow.speed, gender: stNow.gender, character: stNow.character },
+      });
+      scheduleSave();
       await bot.deleteMessage(chatId, wait.message_id).catch(() => {});
       await bot.sendVoice(
         chatId,
@@ -2660,6 +3138,7 @@ if (PORT) {
   }
 }
 
+await initCloud();
 console.log('Bot ishga tushdi');
 pollLoop();
 // Proxy'larni fonda doim yangilab turamiz
