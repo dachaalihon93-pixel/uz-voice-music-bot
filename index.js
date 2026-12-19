@@ -12,6 +12,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import {
+  PDF_MAX_PAGES,
+  PDF_SESSION_TTL_MS,
+  PDF_MIN_CONFIDENCE,
+  extractPdfImage,
+  cleanPdfName,
+  downloadTelegramFile,
+  pdfOcr,
+  buildPdf,
+} from './pdf-tools.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const YTDLP = path.join(__dirname, 'bin', 'yt-dlp');
@@ -32,6 +42,9 @@ const bot = new TelegramBot(TOKEN, { polling: false, request: { timeout: 120000 
 
 // ---------- Tugmalar ----------
 const BTN_TTS = '🎤 Matndan ovozga';
+const BTN_PDF = '📄 Rasmdan PDF ga';
+const BTN_PDF_DONE = '✅ Tayyor';
+const BTN_PDF_CANCEL = '❌ Bekor qilish';
 const BTN_SETTINGS = '⚙️ Ovoz sozlamalari';
 const BTN_FEEDBACK = '📨 Takliflar va murojaatlar';
 const BTN_FB_SUGGEST = '💡 Taklif';
@@ -243,7 +256,7 @@ function kb(rows) {
 }
 
 function mainKeyboardFor(chatId) {
-  const rows = [[{ text: BTN_TTS }], [{ text: BTN_SETTINGS }], [{ text: BTN_FEEDBACK }]];
+  const rows = [[{ text: BTN_TTS }], [{ text: BTN_PDF }], [{ text: BTN_SETTINGS }], [{ text: BTN_FEEDBACK }]];
   if (isAdmin(chatId)) rows.push([{ text: BTN_ADMIN }]);
   return kb(rows);
 }
@@ -277,6 +290,9 @@ const ttsAt = new Map();
 const TTS_WINDOW_MS = 10 * 60 * 1000;
 // chatId -> { speed, gender, character }
 const settings = new Map();
+
+// Rasmdan PDF ga: chatId -> { images: [{ fileId, kind }], createdAt }
+const pdfSessions = new Map();
 
 try {
   if (fs.existsSync('settings.json')) {
@@ -2624,7 +2640,7 @@ async function handleAdminInput(msg, chatId, raw, text) {
         await bot.sendMessage(chatId, 'Bosh menyu. Tugmalardan birini tanlang:', mainKeyboardFor(chatId));
         return true;
       }
-      if (raw === BTN_SETTINGS || raw === BTN_TTS || raw === BTN_FEEDBACK) {
+      if (raw === BTN_SETTINGS || raw === BTN_TTS || raw === BTN_FEEDBACK || raw === BTN_PDF) {
         mode.set(chatId, 'main');
         return false;
       }
@@ -3001,6 +3017,195 @@ async function handleAdminCallback(chatId, data, msg, answer) {
   return false;
 }
 
+// ---------- Rasmdan PDF ga ----------
+class PdfUserError extends Error {}
+
+function pdfCollectKeyboard() {
+  return kb([[{ text: BTN_PDF_DONE }], [{ text: BTN_PDF_CANCEL }]]);
+}
+
+function getPdfSession(chatId) {
+  const s = pdfSessions.get(chatId);
+  if (!s) return null;
+  if (Date.now() - s.createdAt > PDF_SESSION_TTL_MS) {
+    pdfSessions.delete(chatId);
+    const m = mode.get(chatId);
+    if (m === 'pdf_collect' || m === 'pdf_name') mode.set(chatId, 'main');
+    return null;
+  }
+  return s;
+}
+
+function pdfImageErrorText(code) {
+  return code === 'big'
+    ? 'Rasm hajmi juda katta. 20 MB dan kichik rasm yuboring.'
+    : "Bu rasm formati qo'llab-quvvatlanmaydi. JPG yoki PNG yuboring.";
+}
+
+async function startPdfFlow(chatId) {
+  pdfSessions.set(chatId, { images: [], createdAt: Date.now() });
+  mode.set(chatId, 'pdf_collect');
+  ttsAt.delete(chatId);
+  await bot.sendMessage(
+    chatId,
+    `📄 Rasmlarni yuboring.\n\n` +
+      `Shartlar:\n` +
+      `• Rasm tiniq va sifatli bo'lsin\n` +
+      `• Matn bosma harflarda bo'lsin (qo'lda yozilgan emas)\n` +
+      `• 2 va undan ko'p bet bo'lsa, tartib bilan yuboring\n\n` +
+      `Eng yaxshi sifat uchun rasmni «Fayl» qilib yuboring.\n` +
+      `Rasmlarni yuborib bo'lgach, «${BTN_PDF_DONE}» tugmasini bosing.`,
+    pdfCollectKeyboard()
+  );
+}
+
+async function cancelPdfFlow(chatId) {
+  pdfSessions.delete(chatId);
+  mode.set(chatId, 'main');
+  await bot.sendMessage(chatId, 'PDF yaratish bekor qilindi.', mainKeyboardFor(chatId));
+}
+
+// Rasmlar (photo yoki rasm-fayl) shu yerga keladi. PDF rejimida betlar kelish tartibida saqlanadi.
+async function handlePdfMedia(msg, chatId) {
+  const curMode = mode.get(chatId) || 'main';
+  if (curMode === 'pdf_busy') {
+    await bot.sendMessage(chatId, '⏳ PDF tayyorlanmoqda. Biroz kuting.');
+    return;
+  }
+  const img = extractPdfImage(msg);
+  const isImageMsg = Array.isArray(msg.photo) && msg.photo.length > 0
+    ? true
+    : !!(msg.document && /^image\//i.test(msg.document.mime_type || ''));
+
+  if (!isImageMsg) {
+    if (curMode === 'pdf_collect') {
+      await bot.sendMessage(chatId, 'Faqat rasm yuboring (JPG yoki PNG).', pdfCollectKeyboard());
+    } else if (curMode === 'pdf_name') {
+      await bot.sendMessage(chatId, 'PDF ga nom yozing.', kb([[{ text: BTN_PDF_CANCEL }]]));
+    }
+    return;
+  }
+
+  if (curMode === 'pdf_name') {
+    await bot.sendMessage(chatId, `Hozir PDF ga nom bering. Rasm qo'shish tugadi.`, kb([[{ text: BTN_PDF_CANCEL }]]));
+    return;
+  }
+
+  const s = getPdfSession(chatId);
+  if (curMode === 'pdf_collect' && s) {
+    if (!img || img.error) {
+      await bot.sendMessage(chatId, pdfImageErrorText(img && img.error), pdfCollectKeyboard());
+      return;
+    }
+    if (s.images.length >= PDF_MAX_PAGES) {
+      await bot.sendMessage(
+        chatId,
+        `Bir PDF ga eng ko'pi ${PDF_MAX_PAGES} ta rasm qo'shish mumkin. «${BTN_PDF_DONE}» tugmasini bosing.`,
+        pdfCollectKeyboard()
+      );
+      return;
+    }
+    // muhim: await dan oldin qo'shamiz, shunda albomdagi rasmlar tartibi buzilmaydi
+    s.images.push(img);
+    const n = s.images.length;
+    await bot.sendMessage(
+      chatId,
+      `✅ ${n}-bet qabul qilindi. Yana rasm yuboring yoki «${BTN_PDF_DONE}» tugmasini bosing.`,
+      pdfCollectKeyboard()
+    );
+    return;
+  }
+
+  // PDF sessiyasi yo'q: avval obunani tekshiramiz va tugmani bosishni aytamiz
+  if (!(await checkSubscribed(chatId))) {
+    await sendSubscriptionPrompt(chatId);
+    return;
+  }
+  if (img && img.error) {
+    await bot.sendMessage(chatId, pdfImageErrorText(img.error));
+    return;
+  }
+  await bot.sendMessage(chatId, `Rasmdan PDF yaratish uchun avval «${BTN_PDF}» tugmasini bosing.`, mainKeyboardFor(chatId));
+}
+
+async function processPdfToSend(chatId, images, title, fileName) {
+  let wait = null;
+  const setStatus = async (text) => {
+    if (!wait) {
+      wait = await bot.sendMessage(chatId, text).catch(() => null);
+      return;
+    }
+    await bot
+      .editMessageText(text, { chat_id: chatId, message_id: wait.message_id })
+      .catch(() => {});
+  };
+  try {
+    await setStatus(`⏳ PDF tayyorlanmoqda... (0/${images.length})`);
+    const texts = [];
+    for (let i = 0; i < images.length; i++) {
+      await setStatus(`⏳ ${i + 1}/${images.length}-bet o'qilmoqda...`);
+      const buf = await downloadTelegramFile(bot, images[i].fileId);
+      const { text, confidence } = await pdfOcr(buf);
+      const letters = (text.match(/[\p{L}\p{N}]/gu) || []).length;
+      if (letters < 2 || confidence < PDF_MIN_CONFIDENCE) {
+        throw new PdfUserError(
+          `${i + 1}-betdagi matn aniq o'qilmadi. Rasm tiniq va faqat bosma harflarda bo'lsin.`
+        );
+      }
+      texts.push(text);
+    }
+    await setStatus('⏳ PDF yigilmoqda...');
+    const pdf = await buildPdf(texts, title);
+    if (wait) {
+      await bot.deleteMessage(chatId, wait.message_id).catch(() => {});
+      wait = null;
+    }
+    await bot.sendDocument(
+      chatId,
+      pdf,
+      {
+        caption: `📄 ${fileName}\n${images.length} bet`,
+        reply_markup: mainKeyboardFor(chatId).reply_markup,
+      },
+      { filename: fileName, contentType: 'application/pdf' }
+    );
+    mode.set(chatId, 'main');
+  } catch (e) {
+    console.error('PDF xato:', e.message);
+    mode.set(chatId, 'main');
+    const userMsg = e instanceof PdfUserError
+      ? e.message
+      : "PDF tayyorlab bo'lmadi. Birozdan keyin qayta urinib ko'ring.";
+    if (wait) await bot.deleteMessage(chatId, wait.message_id).catch(() => {});
+    await bot
+      .sendMessage(chatId, `❌ ${userMsg}\n\nQaytadan urinish uchun «${BTN_PDF}» tugmasini bosing.`, mainKeyboardFor(chatId))
+      .catch(() => {});
+  }
+}
+
+async function handlePdfNameInput(chatId, rawName) {
+  const s = getPdfSession(chatId);
+  if (!s || !s.images.length) {
+    pdfSessions.delete(chatId);
+    mode.set(chatId, 'main');
+    await bot.sendMessage(
+      chatId,
+      `PDF sessiyasi topilmadi. «${BTN_PDF}» tugmasini bosing.`,
+      mainKeyboardFor(chatId)
+    );
+    return;
+  }
+  const name = cleanPdfName(rawName);
+  if (!name) {
+    await bot.sendMessage(chatId, "Nom bo'sh bo'lmasin. PDF ga nom yozing:", kb([[{ text: BTN_PDF_CANCEL }]]));
+    return;
+  }
+  const fileName = `${name}.pdf`;
+  pdfSessions.delete(chatId);
+  mode.set(chatId, 'pdf_busy');
+  await processPdfToSend(chatId, s.images, name, fileName);
+}
+
 process.on('SIGTERM', () => {
   saveLocal();
   ghPush().catch(() => {}).finally(() => process.exit(0));
@@ -3029,6 +3234,7 @@ bot.onText(/^\/start/, async (msg) => {
     chatId,
     'Salom! Quyidagi tugmalardan birini tanlang:\n\n' +
       `${BTN_TTS} — matnni ovozli xabarga aylantirish\n` +
+      `${BTN_PDF} — rasmlardagi bosma matnni PDF ga aylantirish\n` +
       `${BTN_SETTINGS} — ovoz, tezlik, harakter va formatni sozlash\n` +
       `${BTN_FEEDBACK} — taklif yoki murojaat yuborish` +
       (isAdmin(chatId) ? `\n${BTN_ADMIN} — admin panel` : '') +
@@ -3044,7 +3250,10 @@ bot.on('message', async (msg) => {
     await bot.sendMessage(chatId, '🚫 Siz botdan bloklangansiz. Undan foydalana olmaysiz.').catch(() => {});
     return;
   }
-  if (!msg.text) return;
+  if (!msg.text) {
+    await handlePdfMedia(msg, chatId);
+    return;
+  }
   const raw = msg.text.trim();
   if (raw.startsWith('/')) return;
   const text = stripCheck(raw);
@@ -3091,6 +3300,59 @@ bot.on('message', async (msg) => {
     fbPending.delete(chatId);
     mode.set(chatId, 'main');
     await sendFeedbackToAdmins(msg, chatId, kind);
+    return;
+  }
+
+  // --- Rasmdan PDF ga ---
+  if (curMode === 'pdf_busy') {
+    await bot.sendMessage(chatId, '⏳ PDF tayyorlanmoqda. Biroz kuting.');
+    return;
+  }
+  if (raw === BTN_PDF) {
+    await startPdfFlow(chatId);
+    return;
+  }
+  if (curMode === 'pdf_collect') {
+    if (raw === BTN_PDF_CANCEL || raw === BTN_BACK) {
+      await cancelPdfFlow(chatId);
+      return;
+    }
+    if (raw === BTN_PDF_DONE) {
+      const s = getPdfSession(chatId);
+      if (!s) {
+        mode.set(chatId, 'main');
+        await bot.sendMessage(
+          chatId,
+          `PDF sessiyasi muddati tugadi. «${BTN_PDF}» tugmasini qaytadan bosing.`,
+          mainKeyboardFor(chatId)
+        );
+        return;
+      }
+      if (!s.images.length) {
+        await bot.sendMessage(chatId, 'Avval kamida bitta rasm yuboring.', pdfCollectKeyboard());
+        return;
+      }
+      mode.set(chatId, 'pdf_name');
+      await bot.sendMessage(
+        chatId,
+        `PDF ga nom bering.\n\nNomni yozib yuboring (masalan: «Shartnoma»).`,
+        kb([[{ text: BTN_PDF_CANCEL }]])
+      );
+      return;
+    }
+    await bot.sendMessage(
+      chatId,
+      `Rasm yuboring yoki «${BTN_PDF_DONE}» tugmasini bosing.`,
+      pdfCollectKeyboard()
+    );
+    return;
+  }
+  if (curMode === 'pdf_name') {
+    if (raw === BTN_PDF_CANCEL || raw === BTN_BACK) {
+      await cancelPdfFlow(chatId);
+      return;
+    }
+    await handlePdfNameInput(chatId, raw);
     return;
   }
 
