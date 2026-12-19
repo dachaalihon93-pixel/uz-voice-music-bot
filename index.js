@@ -33,6 +33,10 @@ const bot = new TelegramBot(TOKEN, { polling: false, request: { timeout: 120000 
 // ---------- Tugmalar ----------
 const BTN_TTS = '🎤 Matndan ovozga';
 const BTN_SETTINGS = '⚙️ Ovoz sozlamalari';
+const BTN_FEEDBACK = '📨 Takliflar va murojaatlar';
+const BTN_FB_SUGGEST = '💡 Taklif';
+const BTN_FB_REQUEST = '❗ Murojaat';
+const fbPending = new Map(); // chatId -> 'taklif' | 'murojaat'
 
 const BTN_SPEED = '🎚 Ovoz tezligi';
 const BTN_GENDER = '🚻 Jinsi';
@@ -131,7 +135,7 @@ function kb(rows) {
 }
 
 function mainKeyboardFor(chatId) {
-  const rows = [[{ text: BTN_TTS }], [{ text: BTN_SETTINGS }]];
+  const rows = [[{ text: BTN_TTS }], [{ text: BTN_SETTINGS }], [{ text: BTN_FEEDBACK }]];
   if (isAdmin(chatId)) rows.push([{ text: BTN_ADMIN }]);
   return kb(rows);
 }
@@ -2391,6 +2395,60 @@ function startMessageTo(chatId, targetId) {
 
 const NO_PERM_TEXT = '⛔ Sizda bu amal uchun ruxsat yo\'q.';
 
+// ---------- Takliflar va murojaatlar ----------
+function feedbackKeyboard() {
+  return kb([[{ text: BTN_FB_SUGGEST }], [{ text: BTN_FB_REQUEST }], [{ text: BTN_BACK }]]);
+}
+
+async function showFeedbackMenu(chatId) {
+  mode.set(chatId, 'fb');
+  fbPending.delete(chatId);
+  await bot.sendMessage(
+    chatId,
+    '📨 Takliflar va murojaatlar\n\nNimani yubormoqchisiz? Kerakli tugmani tanlang, keyin xabaringizni yozing:',
+    feedbackKeyboard()
+  );
+}
+
+async function sendFeedbackToAdmins(msg, chatId, kind) {
+  const isSug = kind === 'taklif';
+  const title = isSug ? '💡 Yangi taklif' : '❗ Yangi murojaat';
+  const u = users.get(Number(chatId));
+  const header =
+    `${title}\n\n` +
+    `👤 Kimdan: ${u ? userLabel(u) : msg.from ? msg.from.first_name || 'Nomsiz' : 'Nomsiz'}\n` +
+    `🆔 ID: ${chatId}\n` +
+    `🕒 Vaqt: ${fmtUz(Date.now())}`;
+  const adminIds = new Set([SUPER_ADMIN, ...admins.keys()]);
+  let ok = 0;
+  for (const aid of adminIds) {
+    try {
+      await bot.sendMessage(aid, header);
+      await bot.copyMessage(aid, chatId, msg.message_id);
+      ok++;
+    } catch (e) {
+      try {
+        await bot.sendMessage(aid, `${header}\n\n${msg.text || ''}`);
+        ok++;
+      } catch (e2) {
+        console.error('Taklif/murojaat yuborish xato:', aid, e2.message);
+      }
+    }
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  if (ok > 0) {
+    await bot.sendMessage(
+      chatId,
+      isSug
+        ? '✅ Taklifingiz yuborildi. Rahmat!'
+        : '✅ Murojaatingiz yuborildi. Rahmat!',
+      mainKeyboardFor(chatId)
+    ).catch(() => {});
+  } else {
+    await bot.sendMessage(chatId, '❌ Yuborib bo\'lmadi. Birozdan keyin qayta urinib ko\'ring.', mainKeyboardFor(chatId)).catch(() => {});
+  }
+}
+
 async function handleAdminInput(msg, chatId, raw, text) {
   const curMode = mode.get(chatId) || 'main';
   if (!['admin', 'admin_mand', 'admin_addch', 'admin_msg', 'admin_bcast'].includes(curMode)) {
@@ -2411,7 +2469,7 @@ async function handleAdminInput(msg, chatId, raw, text) {
         await bot.sendMessage(chatId, 'Bosh menyu. Tugmalardan birini tanlang:', mainKeyboardFor(chatId));
         return true;
       }
-      if (raw === BTN_SETTINGS || raw === BTN_TTS) {
+      if (raw === BTN_SETTINGS || raw === BTN_TTS || raw === BTN_FEEDBACK) {
         mode.set(chatId, 'main');
         return false;
       }
@@ -2816,7 +2874,8 @@ bot.onText(/^\/start/, async (msg) => {
     chatId,
     'Salom! Quyidagi tugmalardan birini tanlang:\n\n' +
       `${BTN_TTS} — matnni ovozli xabarga aylantirish\n` +
-      `${BTN_SETTINGS} — ovoz tezligi, jinsi va harakterini sozlash` +
+      `${BTN_SETTINGS} — ovoz tezligi, jinsi va harakterini sozlash\n` +
+      `${BTN_FEEDBACK} — taklif yoki murojaat yuborish` +
       (isAdmin(chatId) ? `\n${BTN_ADMIN} — admin panel` : '') +
       '\n\nShuningdek, tugma bosmasdan musiqa nomi yoki ijrochi nomini yozsangiz — men uni topib beraman.',
     mainKeyboardFor(chatId)
@@ -2840,6 +2899,45 @@ bot.on('message', async (msg) => {
   }
   if (await handleAdminInput(msg, chatId, raw, text)) return;
   const curMode = mode.get(chatId) || 'main';
+
+  // --- Takliflar va murojaatlar ---
+  if (raw === BTN_FEEDBACK) {
+    await showFeedbackMenu(chatId);
+    return;
+  }
+  if (curMode === 'fb') {
+    if (raw === BTN_BACK) {
+      mode.set(chatId, 'main');
+      await bot.sendMessage(chatId, 'Bosh menyu. Tugmalardan birini tanlang:', mainKeyboardFor(chatId));
+      return;
+    }
+    if (raw === BTN_FB_SUGGEST || raw === BTN_FB_REQUEST) {
+      const kind = raw === BTN_FB_SUGGEST ? 'taklif' : 'murojaat';
+      fbPending.set(chatId, kind);
+      mode.set(chatId, 'fb_write');
+      await bot.sendMessage(
+        chatId,
+        kind === 'taklif'
+          ? '💡 Taklifingizni yozing. Yozib bo\'lgach, u to\'g\'ridan to\'g\'ri adminlarga yuboriladi:'
+          : '❗ Murojaatingizni yozing. Yozib bo\'lgach, u to\'g\'ridan to\'g\'ri adminlarga yuboriladi:',
+        kb([[{ text: BTN_BACK }]])
+      );
+      return;
+    }
+    await bot.sendMessage(chatId, 'Tugmalardan birini tanlang:', feedbackKeyboard());
+    return;
+  }
+  if (curMode === 'fb_write') {
+    if (raw === BTN_BACK) {
+      await showFeedbackMenu(chatId);
+      return;
+    }
+    const kind = fbPending.get(chatId) || 'murojaat';
+    fbPending.delete(chatId);
+    mode.set(chatId, 'main');
+    await sendFeedbackToAdmins(msg, chatId, kind);
+    return;
+  }
 
   // --- Instagram linki ---
   const igMatch = raw.match(IG_REGEX);
