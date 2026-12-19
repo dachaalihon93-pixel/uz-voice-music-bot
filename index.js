@@ -249,7 +249,7 @@ async function textToSpeech(text, chatId) {
 // ---------- Bo'limlarni ko'rsatish ----------
 function showSettingsMenu(chatId) {
   mode.set(chatId, 'menu');
-  return bot.sendMessage(chatId, 'Ovozni sozlang.', settingsKeyboard);
+  return bot.sendMessage(chatId, 'Ovozni sozlang.', settingsKeyboardFor(chatId));
 }
 
 function speedMenu(chatId) {
@@ -1419,11 +1419,816 @@ async function downloadMusic(chatId, item) {
   }
 }
 
+// ---------- Admin tizimi ----------
+const SUPER_ADMIN = 9066253698;
+const DATA_FILE = path.join(__dirname, 'data.json');
+const BTN_ADMIN = '🛠 Admin';
+const BTN_USERS = '👥 Foydalanuvchilar';
+const BTN_PERMS = '🛡 Admin ruxsatlari';
+const BTN_MSG = '✉️ Xabar yozish';
+const BTN_BCAST = '📢 Barchaga e\'lon';
+const BTN_MAND = '📌 Majburiy obunalar';
+const BTN_ADDCH = '➕ Majburiy obunalarni qo\'shish';
+const BTN_DELCH = '🗑 Majburiy obunalarni o\'chirish';
+const USERS_PAGE = 10;
+
+const PERMS = [
+  { id: 'users', label: '👥 Foydalanuvchilar bilan ishlash' },
+  { id: 'permissions', label: '🛡 Admin ruxsatlarini boshqarish' },
+  { id: 'message', label: '✉️ Foydalanuvchiga xabar yozish' },
+  { id: 'broadcast', label: '📢 Barchaga e\'lon yuborish' },
+  { id: 'mandatory', label: '📌 Majburiy obunalarni boshqarish' },
+];
+const ALL_PERMS = Object.fromEntries(PERMS.map((p) => [p.id, true]));
+
+const users = new Map(); // id -> { id, first_name, username, firstSeen, lastSeen }
+const blockedUsers = new Set();
+const admins = new Map(); // id -> { perms: { users: true, ... } }
+const exemptUsers = new Set();
+const channels = []; // { ref, link, title }
+const subscribedOnce = new Set();
+const pendingChannels = new Map(); // chatId -> { ref, link }
+const adminMsgTarget = new Map(); // chatId -> target user id
+
+function loadData() {
+  try {
+    if (!fs.existsSync(DATA_FILE)) return;
+    const d = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+    for (const [k, v] of Object.entries(d.users || {})) users.set(Number(k), { ...v, id: Number(k) });
+    for (const id of d.blocked || []) blockedUsers.add(Number(id));
+    for (const [k, v] of Object.entries(d.admins || {})) admins.set(Number(k), { perms: { ...(v.perms || {}) } });
+    for (const id of d.exempt || []) exemptUsers.add(Number(id));
+    for (const c of d.channels || []) if (c && c.ref) channels.push(c);
+    for (const id of d.subscribedOnce || []) subscribedOnce.add(Number(id));
+    // Bosh admin hech qachon bloklanmaydi va adminlar ro'yxatidan chiqmaydi
+    blockedUsers.delete(SUPER_ADMIN);
+    admins.delete(SUPER_ADMIN);
+  } catch (e) {
+    console.error('data.json o\'qilmadi:', e.message);
+  }
+}
+
+function saveData() {
+  try {
+    fs.writeFileSync(
+      DATA_FILE,
+      JSON.stringify(
+        {
+          users: Object.fromEntries(users),
+          blocked: [...blockedUsers],
+          admins: Object.fromEntries(admins),
+          exempt: [...exemptUsers],
+          channels,
+          subscribedOnce: [...subscribedOnce],
+        },
+        null,
+        1
+      )
+    );
+  } catch (e) {
+    console.error('data.json yozilmadi:', e.message);
+  }
+}
+
+loadData();
+let saveTimer = null;
+function scheduleSave() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    saveData();
+  }, 1000);
+}
+
+function registerUser(u) {
+  if (!u || !u.id || u.is_bot) return;
+  const id = Number(u.id);
+  const cur = users.get(id);
+  if (!cur) {
+    users.set(id, {
+      id,
+      first_name: u.first_name || '',
+      username: u.username || '',
+      firstSeen: Date.now(),
+      lastSeen: Date.now(),
+    });
+    scheduleSave();
+    return;
+  }
+  cur.lastSeen = Date.now();
+  const fn = u.first_name || '';
+  const un = u.username || '';
+  if (fn !== cur.first_name || un !== (cur.username || '')) {
+    cur.first_name = fn;
+    cur.username = un;
+    scheduleSave();
+  }
+}
+
+function userLabel(u) {
+  return (u.first_name || 'Nomsiz') + (u.username ? ` (@${u.username})` : '');
+}
+
+const isSuper = (id) => Number(id) === SUPER_ADMIN;
+const isAdmin = (id) => isSuper(id) || admins.has(Number(id));
+function hasPerm(id, perm) {
+  if (isSuper(id)) return true;
+  const a = admins.get(Number(id));
+  return !!(a && a.perms && a.perms[perm]);
+}
+const isBlocked = (id) => blockedUsers.has(Number(id));
+const isExempt = (id) => isSuper(id) || admins.has(Number(id)) || exemptUsers.has(Number(id));
+
+function settingsKeyboardFor(chatId) {
+  const rows = [[{ text: BTN_SPEED }, { text: BTN_GENDER }], [{ text: BTN_CHARACTER }]];
+  if (isAdmin(chatId)) rows.push([{ text: BTN_ADMIN }]);
+  rows.push([{ text: BTN_BACK }]);
+  return kb(rows);
+}
+
+function adminKeyboardFor(chatId) {
+  const rows = [];
+  if (hasPerm(chatId, 'users')) rows.push([{ text: BTN_USERS }]);
+  if (hasPerm(chatId, 'permissions')) rows.push([{ text: BTN_PERMS }]);
+  const comm = [];
+  if (hasPerm(chatId, 'message')) comm.push({ text: BTN_MSG });
+  if (hasPerm(chatId, 'broadcast')) comm.push({ text: BTN_BCAST });
+  if (comm.length) rows.push(comm);
+  if (hasPerm(chatId, 'mandatory')) rows.push([{ text: BTN_MAND }]);
+  rows.push([{ text: BTN_BACK }]);
+  return kb(rows);
+}
+
+async function showAdminPanel(chatId, notice) {
+  mode.set(chatId, 'admin');
+  const text = (notice ? notice + '\n\n' : '') + '🛠 Admin panel\n\nKerakli bo\'limni tanlang:';
+  await bot.sendMessage(chatId, text, adminKeyboardFor(chatId));
+}
+
+function sortedUsers() {
+  return [...users.values()].sort((a, b) => a.firstSeen - b.firstSeen);
+}
+
+function selectedUser(page, idx) {
+  return sortedUsers()[Number(page) * USERS_PAGE + Number(idx)] || null;
+}
+
+function usersListContent(page, prefix = 'aus') {
+  const all = sortedUsers();
+  const totalPages = Math.max(1, Math.ceil(all.length / USERS_PAGE));
+  page = Math.max(0, Math.min(Number(page) || 0, totalPages - 1));
+  const slice = all.slice(page * USERS_PAGE, page * USERS_PAGE + USERS_PAGE);
+  let text = `👥 Foydalanuvchilar\n\nJami: ${all.length} ta\nBloklangan: ${blockedUsers.size} ta\nAdminlar: ${admins.size} ta\n`;
+  if (!all.length) {
+    text += '\nHozircha foydalanuvchilar yo\'q.';
+    return { text, rows: [], page };
+  }
+  text += '\n';
+  slice.forEach((u, i) => {
+    const n = page * USERS_PAGE + i + 1;
+    const tags = [];
+    if (isSuper(u.id)) tags.push('bosh admin');
+    else if (admins.has(u.id)) tags.push('admin');
+    if (blockedUsers.has(u.id)) tags.push('bloklangan');
+    text += `${n}. ${userLabel(u)} — ID: ${u.id}${tags.length ? ' [' + tags.join(', ') + ']' : ''}\n`;
+  });
+  const rows = [];
+  let row = [];
+  slice.forEach((_, i) => {
+    row.push({ text: String(page * USERS_PAGE + i + 1), callback_data: `${prefix}:${page}:${i}` });
+    if (row.length === 5) {
+      rows.push(row);
+      row = [];
+    }
+  });
+  if (row.length) rows.push(row);
+  if (totalPages > 1) {
+    rows.push([
+      { text: '⬅️', callback_data: `aul:${prefix}:${page - 1}` },
+      { text: `${page + 1}/${totalPages}`, callback_data: 'anoop' },
+      { text: '➡️', callback_data: `aul:${prefix}:${page + 1}` },
+    ]);
+  }
+  return { text, rows, page };
+}
+
+async function sendUsersList(chatId, page, hint, prefix = 'aus') {
+  const c = usersListContent(page, prefix);
+  const text = hint ? `${hint}\n\n${c.text}` : c.text;
+  await bot.sendMessage(chatId, text, c.rows.length ? { reply_markup: { inline_keyboard: c.rows } } : {});
+}
+
+function userCardContent(page, idx, notice) {
+  const u = selectedUser(page, idx);
+  if (!u) return null;
+  const adminFlag = admins.has(u.id);
+  const superFlag = isSuper(u.id);
+  const n = Number(page) * USERS_PAGE + Number(idx) + 1;
+  let text =
+    `👤 Foydalanuvchi #${n}\n\n` +
+    `Ism: ${u.first_name || 'Nomsiz'}\n` +
+    (u.username ? `Username: @${u.username}\n` : '') +
+    `ID: ${u.id}\n` +
+    `Holati: ${blockedUsers.has(u.id) ? '🚫 bloklangan' : '✅ faol'}\n` +
+    `Admin: ${superFlag ? '👑 bosh admin' : adminFlag ? '🛡 admin' : 'yo\'q'}\n` +
+    `Majburiy obuna: ${isExempt(u.id) ? '🕊 xalos qilingan' : '📌 talab qilinadi'}`;
+  if (notice) text = `${notice}\n\n${text}`;
+  const rows = [];
+  if (!superFlag) {
+    rows.push([{ text: blockedUsers.has(u.id) ? '✅ Blokdan chiqarish' : '🚫 Bloklash', callback_data: `aub:${page}:${idx}` }]);
+    rows.push([{ text: adminFlag ? '👑 Adminlikdan bo\'shatish' : '👑 Admin etib tayinlash', callback_data: `aua:${page}:${idx}` }]);
+    if (!adminFlag) rows.push([{ text: exemptUsers.has(u.id) ? '📌 Majburiy obunalarni tiklash' : '🕊 Majburiy obunalardan xalos qilish', callback_data: `aue:${page}:${idx}` }]);
+    rows.push([{ text: BTN_MSG, callback_data: `aum:${page}:${idx}` }]);
+  }
+  if (adminFlag) rows.push([{ text: BTN_PERMS, callback_data: `aur:${page}:${idx}` }]);
+  rows.push([{ text: BTN_BACK, callback_data: `aul:aus:${page}` }]);
+  return { text, rows };
+}
+
+function permsScreenContent(targetId, page, idx) {
+  const a = admins.get(Number(targetId));
+  if (!a) return null;
+  const u = users.get(Number(targetId));
+  let text =
+    `🛡 ${u ? userLabel(u) : targetId} — admin ruxsatlari\n\n` +
+    '✅ belgilangan ruxsatlar amal qiladi. Ruxsatni yoqish yoki o\'chirish uchun ustiga bosing:';
+  const rows = PERMS.map((p) => [
+    { text: `${a.perms[p.id] ? CHECK : ''}${p.label}`, callback_data: `aup:${targetId}:${p.id}:${page}:${idx}` },
+  ]);
+  rows.push([{ text: BTN_BACK, callback_data: Number(page) < 0 ? 'apv' : `aus:${page}:${idx}` }]);
+  return { text, rows };
+}
+
+async function sendAdminsPermList(chatId) {
+  const ids = [...admins.keys()];
+  if (!ids.length) {
+    await bot.sendMessage(
+      chatId,
+      '🛡 Adminlar ro\'yxati\n\nHozircha adminlar yo\'q. Admin tayinlash uchun «👥 Foydalanuvchilar» bo\'limidan foydalanuvchini tanlang.'
+    );
+    return;
+  }
+  const rows = ids.map((id) => {
+    const u = users.get(id);
+    return [{ text: `🛡 ${u ? userLabel(u) : id}`, callback_data: `aurx:${id}` }];
+  });
+  await bot.sendMessage(chatId, '🛡 Adminlar ro\'yxati\n\nRuxsatlarini ko\'rish yoki o\'zgartirish uchun adminni tanlang:', {
+    reply_markup: { inline_keyboard: rows },
+  });
+}
+
+let botIdCache = null;
+async function getBotId() {
+  if (!botIdCache) {
+    const me = await bot.getMe();
+    botIdCache = me.id;
+  }
+  return botIdCache;
+}
+
+function parseChannelInput(input) {
+  let s = String(input || '').trim();
+  if (/^-100\d+$/.test(s)) return { ref: s, link: s };
+  if (/^@[A-Za-z0-9_]{4,}$/.test(s)) return { ref: s, link: 'https://t.me/' + s.slice(1) };
+  let t = s.replace(/^https?:\/\//i, '').replace(/^(www\.)?(t\.me|telegram\.me|telegram\.dog)\//i, '');
+  if (t === s) return null;
+  t = t.replace(/^\/+/, '').split(/[?#]/)[0].replace(/\/+$/, '');
+  if (/^\+/.test(t) || /^joinchat\//i.test(t) || /^c\//i.test(t)) return { invite: true };
+  if (/^[A-Za-z0-9_]{4,}$/.test(t)) return { ref: '@' + t, link: 'https://t.me/' + t };
+  return null;
+}
+
+async function showMandatoryPanel(chatId) {
+  mode.set(chatId, 'admin_mand');
+  pendingChannels.delete(chatId);
+  let text = '📌 Majburiy obunalar\n\n';
+  if (!channels.length) {
+    text += 'Hozircha majburiy obunalar yo\'q.';
+  } else {
+    text += `Kanallar (${channels.length} ta):\n`;
+    channels.forEach((c, i) => {
+      text += `${i + 1}. ${c.title} — ${c.link}\n`;
+    });
+  }
+  await bot.sendMessage(chatId, text, kb([[{ text: BTN_ADDCH }], [{ text: BTN_DELCH }], [{ text: BTN_BACK }]]));
+}
+
+async function handleAddChannelInput(chatId, raw) {
+  const parsed = parseChannelInput(raw);
+  if (!parsed) {
+    await bot.sendMessage(
+      chatId,
+      '❌ Link noto\'g\'ri. Kanal yoki guruh linkini yuboring (masalan: https://t.me/kanal_nomi).'
+    );
+    return;
+  }
+  if (parsed.invite) {
+    await bot.sendMessage(
+      chatId,
+      '❌ Maxfiy (invite) havolani tekshirib bo\'lmaydi. Ochiq kanal havolasini (https://t.me/nomi) yoki kanal ID raqamini yuboring.'
+    );
+    return;
+  }
+  if (channels.some((c) => c.ref.toLowerCase() === parsed.ref.toLowerCase())) {
+    await bot.sendMessage(
+      chatId,
+      'ℹ️ Bu kanal allaqachon majburiy obunalar ro\'yxatida bor. Boshqa link yuboring yoki «⬅️ Ortga» tugmasini bosing.'
+    );
+    return;
+  }
+  pendingChannels.set(chatId, parsed);
+  await bot.sendMessage(chatId, `Kanal havolasi: ${parsed.link}\n\nUshbu kanalni majburiy obuna sifatida qo\'shamizmi?`, {
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: '✅ Tasdiqlash', callback_data: 'mcok' },
+          { text: '❌ Bekor qilish', callback_data: 'mcno' },
+        ],
+      ],
+    },
+  });
+}
+
+function channelsForDeleteContent() {
+  let text = '🗑 Majburiy obunalarni o\'chirish\n\nQaysi kanalni olib tashlamoqchisiz? Raqamni bosing:';
+  const rows = [];
+  let row = [];
+  channels.forEach((c, i) => {
+    text += `\n${i + 1}. ${c.title} — ${c.link}`;
+    row.push({ text: String(i + 1), callback_data: `mcd:${i}` });
+    if (row.length === 5) {
+      rows.push(row);
+      row = [];
+    }
+  });
+  if (row.length) rows.push(row);
+  return { text, rows };
+}
+
+async function sendChannelsForDelete(chatId) {
+  if (!channels.length) {
+    await bot.sendMessage(chatId, 'Hozircha o\'chiriladigan majburiy obuna yo\'q.', kb([[{ text: BTN_ADDCH }], [{ text: BTN_BACK }]]));
+    return;
+  }
+  const c = channelsForDeleteContent();
+  await bot.sendMessage(chatId, c.text, { reply_markup: { inline_keyboard: c.rows } });
+}
+
+async function checkSubscribed(userId) {
+  if (isExempt(userId)) return true;
+  if (!channels.length) return true;
+  for (const ch of channels) {
+    try {
+      const m = await bot.getChatMember(ch.ref, userId);
+      const st = m.status;
+      const ok = st === 'creator' || st === 'administrator' || st === 'member' || (st === 'restricted' && m.is_member);
+      if (!ok) return false;
+    } catch (e) {
+      return false;
+    }
+  }
+  if (!subscribedOnce.has(Number(userId))) {
+    subscribedOnce.add(Number(userId));
+    scheduleSave();
+  }
+  return true;
+}
+
+async function sendSubscriptionPrompt(chatId) {
+  const left = subscribedOnce.has(Number(chatId));
+  let text = left
+    ? '❌ Kechirasiz, siz bizning kanaldan tark etdingiz. Iltimos, qaytadan obuna bo\'ling.\n\n'
+    : '📌 Botdan foydalanish uchun quyidagi kanal(lar)ga obuna bo\'ling:\n\n';
+  channels.forEach((c, i) => {
+    text += `${i + 1}. ${c.title} — ${c.link}\n`;
+  });
+  text += '\nObuna bo\'lgach «✅ Tekshirish» tugmasini bosing va ishingizni davom ettiring.';
+  await bot
+    .sendMessage(chatId, text, { reply_markup: { inline_keyboard: [[{ text: '✅ Tekshirish', callback_data: 'subchk' }]] } })
+    .catch(() => {});
+}
+
+async function handleSubCheck(chatId, msg, answer) {
+  if (isBlocked(chatId)) {
+    await answer({ text: 'Siz botdan bloklangansiz.' });
+    return;
+  }
+  if (!channels.length) {
+    await answer({ text: 'Majburiy obunalar yo\'q.' });
+    await bot.editMessageText('Majburiy obunalar yo\'q. Botdan foydalanishingiz mumkin.', {
+      chat_id: chatId,
+      message_id: msg.message_id,
+      reply_markup: { inline_keyboard: [] },
+    }).catch(() => {});
+    return;
+  }
+  const ok = await checkSubscribed(chatId);
+  if (ok) {
+    await answer({ text: 'Rahmat!' });
+    await bot.editMessageText('✅ Rahmat, obuna bo\'ldingiz! Omad sizga. Endi botdan foydalanishingiz mumkin.', {
+      chat_id: chatId,
+      message_id: msg.message_id,
+      reply_markup: { inline_keyboard: [] },
+    }).catch(() => {});
+  } else {
+    const left = subscribedOnce.has(Number(chatId));
+    const t = left
+      ? '❌ Kechirasiz, siz bizning kanaldan tark etdingiz. Iltimos, qayta obuna bo\'ling va «✅ Tekshirish» tugmasini bosing.'
+      : '❌ Kechirasiz, siz hali kanal(lar)ga obuna bo\'lmagansiz. Iltimos, obuna bo\'lib «✅ Tekshirish» tugmasini bosing.';
+    await answer({ text: 'Hali obuna emassiz.' });
+    await bot.editMessageText(t, {
+      chat_id: chatId,
+      message_id: msg.message_id,
+      reply_markup: { inline_keyboard: [[{ text: '✅ Tekshirish', callback_data: 'subchk' }]] },
+    }).catch(() => {});
+  }
+}
+
+async function broadcastMessage(adminChatId, sourceMsgId) {
+  let ok = 0;
+  let fail = 0;
+  const ids = [...users.keys()];
+  for (const uid of ids) {
+    try {
+      await bot.copyMessage(uid, adminChatId, sourceMsgId);
+      ok++;
+    } catch (e) {
+      fail++;
+    }
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  await bot
+    .sendMessage(adminChatId, `✅ E\'lon yuborildi.\n\nYetkazildi: ${ok} ta\nXato: ${fail} ta`, adminKeyboardFor(adminChatId))
+    .catch(() => {});
+}
+
+function startMessageTo(chatId, targetId) {
+  const u = users.get(Number(targetId));
+  adminMsgTarget.set(chatId, Number(targetId));
+  mode.set(chatId, 'admin_msg');
+  return bot.sendMessage(chatId, `Xabarni yozing. Habaringiz ${u ? userLabel(u) : targetId} ga boradi.`, kb([[{ text: BTN_BACK }]]));
+}
+
+const NO_PERM_TEXT = '⛔ Sizda bu amal uchun ruxsat yo\'q.';
+
+async function handleAdminInput(msg, chatId, raw, text) {
+  const curMode = mode.get(chatId) || 'main';
+  if (!['admin', 'admin_mand', 'admin_addch', 'admin_msg', 'admin_bcast'].includes(curMode)) {
+    if (raw === BTN_ADMIN && isAdmin(chatId)) {
+      await showAdminPanel(chatId);
+      return true;
+    }
+    return false;
+  }
+  if (!isAdmin(chatId)) {
+    mode.set(chatId, 'main');
+    return false;
+  }
+  try {
+    if (curMode === 'admin') {
+      if (raw === BTN_BACK) {
+        await showSettingsMenu(chatId);
+        return true;
+      }
+      if (raw === BTN_USERS) {
+        if (!hasPerm(chatId, 'users')) { await bot.sendMessage(chatId, NO_PERM_TEXT); return true; }
+        await sendUsersList(chatId, 0, 'Foydalanuvchini tanlash uchun raqamni bosing:', 'aus');
+        return true;
+      }
+      if (raw === BTN_PERMS) {
+        if (!hasPerm(chatId, 'permissions')) { await bot.sendMessage(chatId, NO_PERM_TEXT); return true; }
+        await sendAdminsPermList(chatId);
+        return true;
+      }
+      if (raw === BTN_MSG) {
+        if (!hasPerm(chatId, 'message')) { await bot.sendMessage(chatId, NO_PERM_TEXT); return true; }
+        await sendUsersList(chatId, 0, '✉️ Kimga xabar yozamiz? Foydalanuvchini tanlash uchun raqamni bosing:', 'aums');
+        return true;
+      }
+      if (raw === BTN_BCAST) {
+        if (!hasPerm(chatId, 'broadcast')) { await bot.sendMessage(chatId, NO_PERM_TEXT); return true; }
+        mode.set(chatId, 'admin_bcast');
+        await bot.sendMessage(chatId, '📢 E\'lon matnini yozing. U barcha foydalanuvchilarga yetkaziladi.', kb([[{ text: BTN_BACK }]]));
+        return true;
+      }
+      if (raw === BTN_MAND) {
+        if (!hasPerm(chatId, 'mandatory')) { await bot.sendMessage(chatId, NO_PERM_TEXT); return true; }
+        await showMandatoryPanel(chatId);
+        return true;
+      }
+      if (raw === BTN_BACK) return true;
+      await bot.sendMessage(chatId, 'Admin panel tugmalaridan birini tanlang.', adminKeyboardFor(chatId));
+      return true;
+    }
+    if (curMode === 'admin_mand') {
+      if (raw === BTN_BACK) { await showAdminPanel(chatId); return true; }
+      if (raw === BTN_ADDCH) {
+        if (!hasPerm(chatId, 'mandatory')) { await bot.sendMessage(chatId, NO_PERM_TEXT); return true; }
+        mode.set(chatId, 'admin_addch');
+        pendingChannels.delete(chatId);
+        await bot.sendMessage(
+          chatId,
+          'Majburiy obuna uchun kanal yoki guruhda meni admin etib tayinlang va uning linkini shu yerga yozing.',
+          kb([[{ text: BTN_BACK }]])
+        );
+        return true;
+      }
+      if (raw === BTN_DELCH) {
+        if (!hasPerm(chatId, 'mandatory')) { await bot.sendMessage(chatId, NO_PERM_TEXT); return true; }
+        await sendChannelsForDelete(chatId);
+        return true;
+      }
+      await bot.sendMessage(chatId, 'Tugmalardan birini tanlang.', kb([[{ text: BTN_ADDCH }], [{ text: BTN_DELCH }], [{ text: BTN_BACK }]]));
+      return true;
+    }
+    if (curMode === 'admin_addch') {
+      if (raw === BTN_BACK) {
+        pendingChannels.delete(chatId);
+        await showMandatoryPanel(chatId);
+        return true;
+      }
+      await handleAddChannelInput(chatId, raw);
+      return true;
+    }
+    if (curMode === 'admin_msg') {
+      if (raw === BTN_BACK) {
+        adminMsgTarget.delete(chatId);
+        await showAdminPanel(chatId, 'Xabar yuborish bekor qilindi.');
+        return true;
+      }
+      const targetId = adminMsgTarget.get(chatId);
+      adminMsgTarget.delete(chatId);
+      mode.set(chatId, 'admin');
+      if (!targetId) { await showAdminPanel(chatId, 'Foydalanuvchi tanlanmagan.'); return true; }
+      const u = users.get(targetId);
+      try {
+        await bot.copyMessage(targetId, chatId, msg.message_id);
+        await showAdminPanel(chatId, `✅ Xabar yuborildi: ${u ? userLabel(u) : targetId}.`);
+      } catch (e) {
+        console.error('Admin xabar xato:', e.message);
+        await showAdminPanel(chatId, `❌ Xabarni yuborib bo\'lmadi: ${u ? userLabel(u) : targetId}.`);
+      }
+      return true;
+    }
+    if (curMode === 'admin_bcast') {
+      if (raw === BTN_BACK) {
+        await showAdminPanel(chatId, 'E\'lon bekor qilindi.');
+        return true;
+      }
+      mode.set(chatId, 'admin');
+      await bot.sendMessage(chatId, '⏳ E\'lon yuborilmoqda...', adminKeyboardFor(chatId));
+      broadcastMessage(chatId, msg.message_id).catch((e) => console.error('E\'lon xato:', e.message));
+      return true;
+    }
+  } catch (e) {
+    console.error('Admin input xato:', e.message);
+    return true;
+  }
+  return false;
+}
+
+async function handleAdminCallback(chatId, data, msg, answer) {
+  const parts = data.split(':');
+  const type = parts[0];
+  const edit = async (text, inline) => {
+    await bot
+      .editMessageText(text, {
+        chat_id: chatId,
+        message_id: msg.message_id,
+        reply_markup: { inline_keyboard: inline || [] },
+      })
+      .catch(() => {});
+  };
+  const adminTypes = ['aul', 'aus', 'aums', 'aum', 'aub', 'aua', 'aue', 'aur', 'aurx', 'apv', 'aup', 'mcok', 'mcno', 'mcd', 'mcy', 'mcdelno', 'anoop'];
+  if (!adminTypes.includes(type)) return false;
+  if (type === 'anoop') { await answer(); return true; }
+  const needPerm = (perm) => !hasPerm(chatId, perm);
+
+  try {
+    if (type === 'aul') {
+      const prefix = parts[1] === 'aums' ? 'aums' : 'aus';
+      const perm = prefix === 'aums' ? 'message' : 'users';
+      if (needPerm(perm)) { await answer({ text: NO_PERM_TEXT }); return true; }
+      const c = usersListContent(parts[2], prefix);
+      await answer();
+      await edit(c.text, c.rows);
+      return true;
+    }
+    if (type === 'aus') {
+      if (needPerm('users')) { await answer({ text: NO_PERM_TEXT }); return true; }
+      const c = userCardContent(parts[1], parts[2], null);
+      if (!c) { await answer({ text: 'Foydalanuvchi topilmadi.' }); return true; }
+      await answer();
+      await edit(c.text, c.rows);
+      return true;
+    }
+    if (type === 'aums' || type === 'aum') {
+      if (needPerm('message')) { await answer({ text: NO_PERM_TEXT }); return true; }
+      const u = selectedUser(parts[1], parts[2]);
+      if (!u) { await answer({ text: 'Foydalanuvchi topilmadi.' }); return true; }
+      await answer();
+      await edit(`✉️ Xabar yozish: ${userLabel(u)}`, []);
+      await startMessageTo(chatId, u.id);
+      return true;
+    }
+    if (type === 'aub' || type === 'aua' || type === 'aue') {
+      if (needPerm('users')) { await answer({ text: NO_PERM_TEXT }); return true; }
+      const u = selectedUser(parts[1], parts[2]);
+      if (!u) { await answer({ text: 'Foydalanuvchi topilmadi.' }); return true; }
+      if (u.id === SUPER_ADMIN) {
+        await answer({ text: 'Bosh adminni bloklab yoki adminlikdan bo\'shatib bo\'lmaydi.' });
+        return true;
+      }
+      let notice = '';
+      let toast = '';
+      if (type === 'aub') {
+        if (blockedUsers.has(u.id)) {
+          blockedUsers.delete(u.id);
+          notice = '✅ Foydalanuvchi blokdan chiqarildi.';
+          toast = 'Blokdan chiqarildi';
+        } else {
+          blockedUsers.add(u.id);
+          notice = '🚫 Foydalanuvchi bloklandi. Endi u botdan foydalana olmaydi.';
+          toast = 'Bloklandi';
+        }
+      } else if (type === 'aua') {
+        if (admins.has(u.id)) {
+          admins.delete(u.id);
+          notice = '👑 Foydalanuvchi adminlikdan bo\'shatildi.';
+          toast = 'Adminlikdan bo\'shatildi';
+        } else {
+          blockedUsers.delete(u.id);
+          admins.set(u.id, { perms: { ...ALL_PERMS } });
+          notice = '🛡 Foydalanuvchi admin etib tayinlandi. Unga admin tugmasi ko\'rinadi.';
+          toast = 'Admin etib tayinlandi';
+        }
+      } else if (type === 'aue') {
+        if (exemptUsers.has(u.id)) {
+          exemptUsers.delete(u.id);
+          notice = '📌 Majburiy obunalar tiklandi.';
+          toast = 'Obunalar tiklandi';
+        } else {
+          exemptUsers.add(u.id);
+          notice = '🕊 Foydalanuvchi majburiy obunalardan xalos qilindi.';
+          toast = 'Xalos qilindi';
+        }
+      }
+      saveData();
+      const c = userCardContent(parts[1], parts[2], notice);
+      await answer({ text: toast });
+      if (c) await edit(c.text, c.rows);
+      return true;
+    }
+    if (type === 'aur') {
+      if (needPerm('permissions')) { await answer({ text: NO_PERM_TEXT }); return true; }
+      const u = selectedUser(parts[1], parts[2]);
+      if (!u || !admins.has(u.id)) { await answer({ text: 'Bu foydalanuvchi admin emas.' }); return true; }
+      const c = permsScreenContent(u.id, parts[1], parts[2]);
+      await answer();
+      await edit(c.text, c.rows);
+      return true;
+    }
+    if (type === 'apv') {
+      if (needPerm('permissions')) { await answer({ text: NO_PERM_TEXT }); return true; }
+      const ids = [...admins.keys()];
+      await answer();
+      if (!ids.length) {
+        await edit('🛡 Adminlar ro\'yxati\n\nHozircha adminlar yo\'q.', []);
+        return true;
+      }
+      const rows = ids.map((id) => {
+        const u = users.get(id);
+        return [{ text: `🛡 ${u ? userLabel(u) : id}`, callback_data: `aurx:${id}` }];
+      });
+      await edit('🛡 Adminlar ro\'yxati\n\nRuxsatlarini ko\'rish yoki o\'zgartirish uchun adminni tanlang:', rows);
+      return true;
+    }
+    if (type === 'aurx') {
+      if (needPerm('permissions')) { await answer({ text: NO_PERM_TEXT }); return true; }
+      const c = permsScreenContent(parts[1], -1, 0);
+      if (!c) { await answer({ text: 'Admin topilmadi.' }); return true; }
+      await answer();
+      await edit(c.text, c.rows);
+      return true;
+    }
+    if (type === 'aup') {
+      if (needPerm('permissions')) { await answer({ text: NO_PERM_TEXT }); return true; }
+      const targetId = Number(parts[1]);
+      const perm = parts[2];
+      const page = parts[3];
+      const idx = parts[4];
+      const a = admins.get(targetId);
+      if (!a || !PERMS.some((p) => p.id === perm)) { await answer({ text: 'Ruxsat topilmadi.' }); return true; }
+      a.perms[perm] = !a.perms[perm];
+      saveData();
+      const c = permsScreenContent(targetId, page, idx);
+      await answer({ text: a.perms[perm] ? 'Ruxsat yoqildi' : 'Ruxsat o\'chirildi' });
+      if (c) await edit(c.text, c.rows);
+      return true;
+    }
+    if (type === 'mcok') {
+      if (needPerm('mandatory')) { await answer({ text: NO_PERM_TEXT }); return true; }
+      const p = pendingChannels.get(chatId);
+      if (!p) { await answer({ text: 'Havola topilmadi. Linkni qayta yuboring.' }); return true; }
+      await answer({ text: 'Tekshirilmoqda...' });
+      try {
+        const chat = await bot.getChat(p.ref);
+        const botId = await getBotId();
+        const mem = await bot.getChatMember(p.ref, botId);
+        if (!['creator', 'administrator'].includes(mem.status)) {
+          await edit(
+            '❌ Bot bu kanalda admin emas. Botni kanal yoki guruhga admin qilib qo\'shib, «✅ Tasdiqlash» tugmasini qayta bosing.',
+            [[{ text: '✅ Tasdiqlash', callback_data: 'mcok' }, { text: '❌ Bekor qilish', callback_data: 'mcno' }]]
+          );
+          return true;
+        }
+        if (channels.some((c) => c.ref.toLowerCase() === p.ref.toLowerCase())) {
+          pendingChannels.delete(chatId);
+          await edit('ℹ️ Bu kanal allaqachon ro\'yxatda bor.', []);
+          await bot.sendMessage(chatId, 'Boshqa kanal linkini yuboring yoki «⬅️ Ortga» tugmasini bosing.', kb([[{ text: BTN_BACK }]]));
+          return true;
+        }
+        const title = chat.title || p.link;
+        channels.push({ ref: p.ref, link: p.link, title });
+        pendingChannels.delete(chatId);
+        saveData();
+        await edit(`✅ Majburiy obuna qo\'shildi: ${title}`, []);
+        await bot.sendMessage(chatId, 'Yana kanal qo\'shish uchun yangi linkni yuboring yoki «⬅️ Ortga» tugmasini bosing.', kb([[{ text: BTN_BACK }]]));
+      } catch (e) {
+        console.error('Kanal tekshirish xato:', e.message);
+        await edit('❌ Kanal topilmadi yoki bot u yerda admin emas. Botni kanalga admin qilib qo\'shib, linkni qayta yuboring.', []);
+      }
+      return true;
+    }
+    if (type === 'mcno') {
+      if (needPerm('mandatory')) { await answer({ text: NO_PERM_TEXT }); return true; }
+      pendingChannels.delete(chatId);
+      await answer({ text: 'Bekor qilindi.' });
+      await edit('Bekor qilindi. Yana kanal qo\'shish uchun link yuboring yoki «⬅️ Ortga» tugmasini bosing.', []);
+      return true;
+    }
+    if (type === 'mcd') {
+      if (needPerm('mandatory')) { await answer({ text: NO_PERM_TEXT }); return true; }
+      const i = Number(parts[1]);
+      const c = channels[i];
+      if (!c) { await answer({ text: 'Kanal topilmadi.' }); return true; }
+      await answer();
+      await edit(`Kanalni olib tashlashni tasdiqlang:\n\n${i + 1}. ${c.title} — ${c.link}`, [
+        [
+          { text: '✅ Ha, olib tashlash', callback_data: `mcy:${i}` },
+          { text: '❌ Bekor qilish', callback_data: 'mcdelno' },
+        ],
+      ]);
+      return true;
+    }
+    if (type === 'mcy') {
+      if (needPerm('mandatory')) { await answer({ text: NO_PERM_TEXT }); return true; }
+      const i = Number(parts[1]);
+      const c = channels[i];
+      if (!c) { await answer({ text: 'Kanal topilmadi.' }); return true; }
+      channels.splice(i, 1);
+      saveData();
+      await answer({ text: 'Kanal olib tashlandi.' });
+      await edit(`✅ Kanal olib tashlandi: ${c.title}.\n\nQolgan kanallar: ${channels.length} ta`, []);
+      return true;
+    }
+    if (type === 'mcdelno') {
+      if (needPerm('mandatory')) { await answer({ text: NO_PERM_TEXT }); return true; }
+      await answer({ text: 'Bekor qilindi.' });
+      if (!channels.length) {
+        await edit('Hozircha majburiy obunalar yo\'q.', []);
+      } else {
+        const c = channelsForDeleteContent();
+        await edit(c.text, c.rows);
+      }
+      return true;
+    }
+  } catch (e) {
+    console.error('Admin callback xato:', e.message);
+    await answer();
+    return true;
+  }
+  return false;
+}
+
+process.on('SIGTERM', () => { saveData(); process.exit(0); });
+process.on('SIGINT', () => { saveData(); process.exit(0); });
+
 // ---------- Buyruqlar ----------
-bot.onText(/^\/start/, (msg) => {
-  mode.set(msg.chat.id, 'main');
-  bot.sendMessage(
-    msg.chat.id,
+bot.onText(/^\/start/, async (msg) => {
+  const chatId = msg.chat.id;
+  if (msg.from) registerUser(msg.from);
+  if (isBlocked(chatId)) {
+    await bot.sendMessage(chatId, '🚫 Siz botdan bloklangansiz. Undan foydalana olmaysiz.').catch(() => {});
+    return;
+  }
+  if (!(await checkSubscribed(chatId))) {
+    await sendSubscriptionPrompt(chatId);
+    return;
+  }
+  mode.set(chatId, 'main');
+  await bot.sendMessage(
+    chatId,
     'Salom! Quyidagi tugmalardan birini tanlang:\n\n' +
       `${BTN_TTS} — matnni ovozli xabarga aylantirish\n` +
       `${BTN_SETTINGS} — ovoz tezligi, jinsi va harakterini sozlash\n\n` +
@@ -1433,11 +2238,21 @@ bot.onText(/^\/start/, (msg) => {
 });
 
 bot.on('message', async (msg) => {
-  if (!msg.text) return;
   const chatId = msg.chat.id;
+  if (msg.from) registerUser(msg.from);
+  if (isBlocked(chatId)) {
+    await bot.sendMessage(chatId, '🚫 Siz botdan bloklangansiz. Undan foydalana olmaysiz.').catch(() => {});
+    return;
+  }
+  if (!msg.text) return;
   const raw = msg.text.trim();
   if (raw.startsWith('/')) return;
   const text = stripCheck(raw);
+  if (!(await checkSubscribed(chatId))) {
+    await sendSubscriptionPrompt(chatId);
+    return;
+  }
+  if (await handleAdminInput(msg, chatId, raw, text)) return;
   const curMode = mode.get(chatId) || 'main';
 
   // --- Instagram linki ---
@@ -1560,7 +2375,7 @@ bot.on('message', async (msg) => {
 
   // Sozlamalar menyusidagi matn
   if (curMode === 'menu' || curMode === 'settings') {
-    await bot.sendMessage(chatId, 'Tugmalardan birini tanlang:', settingsKeyboard);
+    await bot.sendMessage(chatId, 'Tugmalardan birini tanlang:', settingsKeyboardFor(chatId));
     return;
   }
 
@@ -1575,7 +2390,24 @@ async function handleCallback(q) {
   const answer = (extra) => bot.answerCallbackQuery(q.id, extra).catch(() => {});
   if (!msg) { await answer(); return; }
   const chatId = msg.chat.id;
+  if (q.from) registerUser(q.from);
   const [type, id, arg] = data.split(':');
+
+  if (type === 'subchk') {
+    await handleSubCheck(chatId, msg, answer);
+    return;
+  }
+  if (isBlocked(chatId)) {
+    await answer({ text: 'Siz botdan bloklangansiz.' });
+    return;
+  }
+  if (!(await checkSubscribed(chatId))) {
+    await answer({ text: 'Avval kanal(lar)ga obuna bo\'ling.' });
+    await sendSubscriptionPrompt(chatId);
+    return;
+  }
+  if (await handleAdminCallback(chatId, data, msg, answer)) return;
+
   const s = searches.get(id);
 
   if (type === 'mx') {

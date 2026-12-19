@@ -6,3 +6,4 @@ sample_*.ogg
 settings.json
 proxy-cache.json
 .env
+data.json
