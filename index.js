@@ -410,16 +410,14 @@ function addHmms(text, hmm) {
   return parts.join('').replace(/[ \t]{2,}/g, ' ').trim();
 }
 
-// Matnni tabiiy tayyorlaymiz: yo'nalish tegi + ma'noli joydagi "hmm" + nafas
+// Matnni tabiiy tayyorlaymiz: ma'noli joydagi "hmm" + nafas.
+// Inglizcha yo'nalish teglari ([soft voice] va h.k.) eleven_v4 da so'zlarni
+// bir necha marta takrorlashga sabab bo'lardi, shuning uchun ular olib tashlandi.
 function buildSpokenText(text, charOpt, speedOpt, voiceOpt) {
   let t = applyPronunciationFixes(String(text || ''));
   t = addBreaths(t, charOpt.breath || '[inhales deeply]');
   t = addHmms(t, voiceOpt && voiceOpt.hmm ? voiceOpt.hmm : charOpt.hmm || 'Hmm...');
-  const head = [voiceOpt ? voiceOpt.direction : '', charOpt.direction];
-  if (speedOpt && speedOpt.id !== 'normal' && charOpt.pace && charOpt.pace[speedOpt.id]) {
-    head.push(charOpt.pace[speedOpt.id]);
-  }
-  return head.filter(Boolean).join(' ') + ' ' + t;
+  return t;
 }
 
 async function elevenTTS(text, userSettings) {
@@ -432,7 +430,7 @@ async function elevenTTS(text, userSettings) {
   // v4 da tezlik va uslub regulyatorlari yo'q: tezlikni audio teg orqali beramiz
   const spokenText = isV4
     ? buildSpokenText(text, charOpt, speedOpt, voiceOpt)
-    : (charOpt.tag ? charOpt.tag + ' ' : '') + text;
+    : text;
 
   const url = `https://api.elevenlabs.io/v1/text-to-speech/${voiceId}?output_format=opus_48000_128`;
   const headers = {
@@ -444,7 +442,9 @@ async function elevenTTS(text, userSettings) {
   console.log('TTS:', voiceId, MODEL_ID, voiceOpt.id, charOpt.id, speedOpt.id, 'belgi:', spokenText.length);
 
   const payload = { text: spokenText, model_id: MODEL_ID };
-  const finalStability = voiceOpt.id === 'monster' || voiceOpt.id === 'alvasti' ? voiceOpt.stability : charOpt.stability;
+  const rawStability = voiceOpt.id === 'monster' || voiceOpt.id === 'alvasti' ? voiceOpt.stability : charOpt.stability;
+  // Past stability modelda so'z/gap takrorlanishiga olib keladi: kamida 0.55
+  const finalStability = Math.max(rawStability, 0.55);
   payload.voice_settings = isV4
     ? { stability: finalStability, similarity_boost: voiceOpt.similarity }
     : { speed: speedOpt.speed, stability: finalStability, similarity_boost: voiceOpt.similarity, style: 0.35 };
@@ -3191,7 +3191,10 @@ bot.on('message', async (msg) => {
       ).catch(() => {});
     } catch (e) {
       console.error('TTS xato:', e.message);
-      await bot.editMessageText('Xatolik yuz berdi. Qayta urinib ko\'ring.', {
+      const msg = /quota_exceeded/i.test(e.message || '')
+        ? '⚠️ Ovoz xizmatining oylik limiti tugagan. Limit yangilangach yana ishlaydi.'
+        : 'Xatolik yuz berdi. Qayta urinib ko\'ring.';
+      await bot.editMessageText(msg, {
         chat_id: chatId,
         message_id: wait.message_id,
       }).catch(() => {});
