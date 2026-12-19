@@ -134,7 +134,7 @@ const VOICES = [
     id: 'alvasti',
     label: 'Alvasti',
     desc: 'Klonlangan alvasti ayol ovozi',
-    voiceId: 'AZnzlk1XvdvUeBnXmlld',
+    voiceId: 'EXAVITQu4vr4xnSDxMaL',
     direction:
       '[evil ghost woman voice, eerie haunting whispery female voice, creepy mysterious, echoing]',
     hmm: 'Hmm...',
