@@ -782,6 +782,362 @@ async function downloadInstagram(chatId, url) {
   }
 }
 
+// ---------- YouTube video va Shorts yuklash ----------
+const YT_REGEX = /https?:\/\/(?:(?:www|m|music)\.)?(?:youtube\.com\/(?:watch\?[^\s]*?v=|shorts\/|live\/|embed\/)|youtu\.be\/)[A-Za-z0-9_-]{11}/i;
+const YT_QUALITIES = [144, 240, 360, 480, 720, 1080];
+const ytVideos = new Map(); // video id -> { id, url, title, uploader, thumb }
+
+function ytVideoIdFromText(text) {
+  const m = String(text || '').match(YT_REGEX);
+  if (!m) return null;
+  const idm = m[0].match(/([A-Za-z0-9_-]{11})(?:[?&#/\s]|$)/);
+  return idm ? idm[1] : null;
+}
+
+function safeFileName(name, maxLen = 70) {
+  const s = String(name || '')
+    .replace(/[\\/:*?"<>|\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return (s || 'video').slice(0, maxLen).trim();
+}
+
+// Video nomi, muallifi va muqova rasmini oladi (oEmbed API orqali, tez ishlaydi)
+async function getYtMeta(id) {
+  const known = ytVideos.get(id);
+  if (known) return known;
+  const meta = {
+    id,
+    url: `https://www.youtube.com/watch?v=${id}`,
+    title: 'YouTube video',
+    uploader: '',
+    thumb: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+  };
+  try {
+    const res = await fetch(
+      `https://www.youtube.com/oembed?url=${encodeURIComponent(meta.url)}&format=json`,
+      { headers: { 'User-Agent': WEB_UA }, signal: AbortSignal.timeout(8000) }
+    );
+    if (res.ok) {
+      const j = await res.json();
+      if (j && j.title) meta.title = String(j.title);
+      if (j && j.author_name) meta.uploader = String(j.author_name);
+      if (j && j.thumbnail_url) meta.thumb = String(j.thumbnail_url);
+    }
+  } catch (e) {
+    console.error('YouTube ma\'lumot xato:', e.message);
+  }
+  ytVideos.set(id, meta);
+  if (ytVideos.size > 300) ytVideos.delete(ytVideos.keys().next().value);
+  return meta;
+}
+
+function ytPreviewKeyboard(id) {
+  return {
+    inline_keyboard: [
+      [{ text: '🎬 Video', callback_data: `yv:${id}` }],
+      [{ text: '🎵 Video musiqasi', callback_data: `ya:${id}` }],
+    ],
+  };
+}
+
+// Link yuborilganda: video muqovasi va 2 ta tugma chiqaradi
+async function showYtPreview(chatId, id) {
+  const wait = await bot.sendMessage(chatId, '⏳ Video aniqlanmoqda...');
+  try {
+    const meta = await getYtMeta(id);
+    let thumbBuf = null;
+    for (const u of [meta.thumb, `https://i.ytimg.com/vi/${id}/hqdefault.jpg`]) {
+      if (!u) continue;
+      try {
+        const r = await fetch(u, { headers: { 'User-Agent': WEB_UA }, signal: AbortSignal.timeout(10000) });
+        if (r.ok) {
+          const b = Buffer.from(await r.arrayBuffer());
+          if (b.length > 1000) { thumbBuf = b; break; }
+        }
+      } catch {}
+    }
+    await bot.deleteMessage(chatId, wait.message_id).catch(() => {});
+    const caption = `🎬 ${meta.title}${meta.uploader ? `\n👤 ${meta.uploader}` : ''}\n\nNima qilamiz?`.slice(0, 1000);
+    if (thumbBuf) {
+      const ok = await bot
+        .sendPhoto(chatId, thumbBuf, { caption, reply_markup: ytPreviewKeyboard(id) })
+        .then(() => true)
+        .catch((e) => {
+          console.error('Muqova yuborish xato:', e.message);
+          return false;
+        });
+      if (ok) return;
+    }
+    await bot.sendMessage(chatId, caption, { reply_markup: ytPreviewKeyboard(id) });
+  } catch (e) {
+    console.error('YouTube aniqlash xato:', e.message);
+    await bot.editMessageText('❌ Videoni aniqlab bo\'lmadi. Linkni tekshirib qayta yuboring.', {
+      chat_id: chatId,
+      message_id: wait.message_id,
+    }).catch(() => {});
+  }
+}
+
+// «🎬 Video» bosilganda: eng pastdan eng balandgacha sifat tugmalari
+async function showYtQuality(chatId, msg, id) {
+  const meta = await getYtMeta(id);
+  const rows = [];
+  for (let i = 0; i < YT_QUALITIES.length; i += 2) {
+    rows.push(
+      YT_QUALITIES.slice(i, i + 2).map((h) => ({ text: `${h}p`, callback_data: `yq:${id}:${h}` }))
+    );
+  }
+  rows.push([{ text: '🎵 Video musiqasi', callback_data: `ya:${id}` }]);
+  const caption = `🎬 ${meta.title}\n\nVideo sifatini tanlang:`.slice(0, 1000);
+  try {
+    await bot.editMessageCaption(caption, {
+      chat_id: chatId,
+      message_id: msg.message_id,
+      reply_markup: { inline_keyboard: rows },
+    });
+  } catch {
+    try {
+      await bot.editMessageText(caption, {
+        chat_id: chatId,
+        message_id: msg.message_id,
+        reply_markup: { inline_keyboard: rows },
+      });
+    } catch {
+      await bot.sendMessage(chatId, caption, { reply_markup: { inline_keyboard: rows } });
+    }
+  }
+}
+
+function runYtDlpVideo(url, destPattern, proxy, height, timeoutMs) {
+  const fmt = `bestvideo[height<=${height}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=${height}]+bestaudio/best[height<=${height}][ext=mp4]/best[height<=${height}]/best`;
+  const args = [
+    '--no-playlist',
+    '--no-warnings',
+    '--no-progress',
+    '--socket-timeout', '10',
+    '--retries', '1',
+    '-f', fmt,
+    '--merge-output-format', 'mp4',
+    '--max-filesize', '49M',
+    ...(proxy ? ['--proxy', proxy] : []),
+    '-o', destPattern,
+    url,
+  ];
+  let child;
+  const promise = new Promise((resolve) => {
+    child = execFile(YTDLP, args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) {
+        resolve({ ok: false, err: `${stderr || ''} ${stdout || ''} ${err.message || ''}`.trim().slice(-400) });
+      } else {
+        resolve({ ok: true });
+      }
+    });
+  });
+  promise.child = child;
+  return promise;
+}
+
+function findVideoFile(dir) {
+  try {
+    // Faqat tayyor (birlashtirilgan) videoni olamiz: video.mp4 / video.webm kabi.
+    // video.f394.mp4 kabi oraliq bo'laklar yaroqsiz (ularda ovoz yo'q).
+    const files = fs
+      .readdirSync(dir)
+      .filter((f) => /^video\.(mp4|mkv|webm|mov)$/i.test(f));
+    if (!files.length) return null;
+    return path.join(dir, files.find((f) => /\.mp4$/i.test(f)) || files[0]);
+  } catch {
+    return null;
+  }
+}
+
+// Videoni proxylar orqali yt-dlp bilan tanlangan sifatda yuklaydi
+async function downloadYtVideoFile(videoUrl, height, outDir) {
+  loadProxyCache();
+  const directDir = path.join(outDir, 'direct');
+  fs.mkdirSync(directDir, { recursive: true });
+  if (!proxyPool.directBlocked) {
+    const res = await runYtDlpVideo(videoUrl, path.join(directDir, 'video.%(ext)s'), null, height, 30000);
+    const f = res.ok ? findVideoFile(directDir) : null;
+    if (f) return f;
+    if (/not a bot|Sign in to confirm/i.test(res.err || '')) {
+      proxyPool.directBlocked = true;
+      console.log('YouTube to\'g\'ridan-to\'g\'ri bloklangan, proxy ishlatamiz');
+    }
+  }
+
+  const deadline = Date.now() + 110000;
+  while (Date.now() < deadline) {
+    const proxies = (await ensureFreshProxies(1, 6000)).slice(0, 3);
+    if (!proxies.length) continue;
+    const attempts = proxies.map((proxy, i) => {
+      const dir = path.join(outDir, `p${Date.now()}_${i}`);
+      fs.mkdirSync(dir, { recursive: true });
+      const p = runYtDlpVideo(videoUrl, path.join(dir, 'video.%(ext)s'), proxy, height, 60000);
+      p.catch(() => {});
+      return { proxy, p, dir };
+    });
+    let winner;
+    try {
+      winner = await Promise.any(
+        attempts.map((a) =>
+          a.p.then((res) => {
+            const f = res.ok ? findVideoFile(a.dir) : null;
+            if (!f) throw Object.assign(new Error('fail'), { err: res.err });
+            return { ...a, file: f };
+          })
+        )
+      );
+    } catch {}
+    if (winner) {
+      for (const a of attempts) {
+        if (a !== winner) {
+          try { a.p.child && a.p.child.kill('SIGKILL'); } catch {}
+        }
+      }
+      console.log('YouTube video yuklandi:', `${height}p, proxy: ${winner.proxy}`);
+      return winner.file;
+    }
+    const results = await Promise.allSettled(attempts.map((a) => a.p));
+    results.forEach((r, i) => {
+      const reason = r.status === 'fulfilled' ? r.value.err : r.reason && r.reason.message;
+      console.error('Video proxy ishlamadi:', attempts[i].proxy, String(reason || '').replace(/\s+/g, ' ').slice(-160));
+      markProxyFailed(attempts[i].proxy);
+    });
+  }
+  throw new Error('YouTube video yuklab bo\'lmadi');
+}
+
+async function downloadYtVideo(chatId, id, height) {
+  const key = `ytv:${chatId}:${id}:${height}`;
+  if (activeDownloads.has(key)) return;
+  activeDownloads.add(key);
+  const status = await bot.sendMessage(chatId, `⏳ ${height}p video yuklanmoqda...`).catch(() => null);
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ytv-'));
+  try {
+    const meta = await getYtMeta(id);
+    const file = await downloadYtVideoFile(meta.url, height, outDir);
+    const stat = fs.statSync(file);
+    if (stat.size > 50 * 1024 * 1024) throw new Error('Video hajmi 50 MB dan katta');
+    const buf = fs.readFileSync(file);
+    if (status) await bot.deleteMessage(chatId, status.message_id).catch(() => {});
+    const name = safeFileName(meta.title, 60);
+    await bot.sendVideo(
+      chatId,
+      buf,
+      {
+        caption: `🎬 ${meta.title}\n📺 ${height}p`.slice(0, 1000),
+        reply_markup: mainKeyboardFor(chatId).reply_markup,
+      },
+      { filename: `${name} - ${height}p.mp4` }
+    );
+    addUsage(chatId, 'youtube', `${meta.title}\n${meta.url} — ${height}p`);
+  } catch (e) {
+    console.error('YouTube video xato:', e.message);
+    const reason = /50 MB|max-filesize|larger than/i.test(e.message || '')
+      ? 'Video hajmi 50 MB dan katta. Pastroq sifatni tanlab ko\'ring.'
+      : 'Videoni yuklab bo\'lmadi. Boshqa sifatni tanlab ko\'ring yoki keyinroq urinib ko\'ring.';
+    if (status) {
+      await bot.editMessageText(`❌ ${reason}`, { chat_id: chatId, message_id: status.message_id }).catch(() => {});
+    } else {
+      await bot.sendMessage(chatId, `❌ ${reason}`).catch(() => {});
+    }
+  } finally {
+    fs.rm(outDir, { recursive: true, force: true }, () => {});
+    activeDownloads.delete(key);
+  }
+}
+
+function convertToMp3(src, dest) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'ffmpeg',
+      ['-y', '-i', src, '-vn', '-c:a', 'libmp3lame', '-b:a', '128k', dest],
+      { timeout: 180000, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err) reject(new Error(String(stderr || err.message || '').trim().slice(-300)));
+        else resolve(dest);
+      }
+    );
+  });
+}
+
+// «🎵 Video musiqasi» bosilganda: videodan musiqani ajratib, video nomi bilan yuboradi
+async function downloadYtAudio(chatId, metaOrId) {
+  const meta = typeof metaOrId === 'string' ? await getYtMeta(metaOrId) : metaOrId;
+  const id = meta.id;
+  const key = `yta:${chatId}:${id}`;
+  if (activeDownloads.has(key)) return;
+  activeDownloads.add(key);
+  const status = await bot
+    .sendMessage(chatId, `⏳ ${meta.title} musiqasi ajratib olinmoqda...`.slice(0, 200))
+    .catch(() => null);
+  let outDir = null;
+  try {
+    const item = {
+      id,
+      url: meta.url,
+      title: meta.title,
+      uploader: meta.uploader || '',
+      duration: meta.duration || 0,
+      source: 'youtube',
+    };
+    let fullPath = cachePathFor(item) || (await ensureAudio(item, true));
+    let ext = path.extname(fullPath).slice(1).toLowerCase();
+    if (ext !== 'mp3' && ext !== 'm4a') {
+      outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'yta-'));
+      const conv = path.join(outDir, 'audio.mp3');
+      try {
+        await convertToMp3(fullPath, conv);
+        fullPath = conv;
+        ext = 'mp3';
+      } catch (e) {
+        console.error('MP3 ga o\'girish xato:', e.message);
+      }
+    }
+    const stat = fs.statSync(fullPath);
+    if (stat.size > 50 * 1024 * 1024) throw new Error('Musiqa hajmi 50 MB dan katta');
+    if (status) await bot.deleteMessage(chatId, status.message_id).catch(() => {});
+    const buf = fs.readFileSync(fullPath);
+    const name = safeFileName(meta.title, 60);
+    if (ext === 'mp3' || ext === 'm4a') {
+      await bot.sendAudio(
+        chatId,
+        buf,
+        {
+          title: meta.title.slice(0, 64),
+          performer: (meta.uploader || '').slice(0, 64),
+          duration: Math.round(meta.duration || 0),
+          reply_markup: mainKeyboardFor(chatId).reply_markup,
+        },
+        { filename: `${name}.${ext}`, contentType: ext === 'mp3' ? 'audio/mpeg' : 'audio/mp4' }
+      );
+    } else {
+      await bot.sendDocument(
+        chatId,
+        buf,
+        { reply_markup: mainKeyboardFor(chatId).reply_markup },
+        { filename: `${name}.${ext || 'mp3'}` }
+      );
+    }
+    addUsage(chatId, 'youtube_music', `${meta.title}${meta.uploader ? ' — ' + meta.uploader : ''}\n${meta.url}`);
+  } catch (e) {
+    console.error('YouTube musiqa xato:', e.message);
+    const reason = /50 MB/i.test(e.message || '')
+      ? 'Musiqa hajmi 50 MB dan katta.'
+      : 'Musiqani ajratib bo\'lmadi. Keyinroq qayta urinib ko\'ring.';
+    if (status) {
+      await bot.editMessageText(`❌ ${reason}`, { chat_id: chatId, message_id: status.message_id }).catch(() => {});
+    } else {
+      await bot.sendMessage(chatId, `❌ ${reason}`).catch(() => {});
+    }
+  } finally {
+    if (outDir) fs.rm(outDir, { recursive: true, force: true }, () => {});
+    activeDownloads.delete(key);
+  }
+}
+
 // ---------- Musiqa qidirish (SoundCloud) ----------
 const MUSIC_PAGE_SIZE = 10;
 const MAX_SEARCHES = 100;
@@ -1591,7 +1947,7 @@ function saveToCache(item, src) {
 const audioInflight = new Map();
 
 // Audio faylni qaytaradi: keshda bo'lsa darhol, bo'lmasa yuklaydi (bir xil qo'shiq ikki marta yuklanmaydi)
-async function ensureAudio(item) {
+async function ensureAudio(item, exact = false) {
   const cached = cachePathFor(item);
   if (cached) return cached;
   const key = item.id && /^[A-Za-z0-9_-]{6,}$/.test(item.id) ? item.id : item.url;
@@ -1609,13 +1965,16 @@ async function ensureAudio(item) {
         ? [
             downloadSamplecutOnce(item.url, path.join(outDir, 'scut')),
             downloadFromXcasper(vid, path.join(outDir, 'xc4'), 's4'),
-            downloadFromSoundCloud(item.title, path.join(outDir, 'sc')),
+            // Aniq videoning musiqasi kerak bo'lsa, boshqa qo'shiqqa o'xshash natijani olmaymiz
+            ...(exact ? [] : [downloadFromSoundCloud(item.title, path.join(outDir, 'sc'))]),
             (async () => {
-              await new Promise((r) => setTimeout(r, 15000));
+              await new Promise((r) => setTimeout(r, exact ? 9000 : 15000));
               return downloadViaProxies(item.url, path.join(outDir, 'px'));
             })(),
           ]
-        : [downloadFromSoundCloud(item.title, path.join(outDir, 'sc'))];
+        : exact
+          ? []
+          : [downloadFromSoundCloud(item.title, path.join(outDir, 'sc'))];
       for (const r of runners) r.catch(() => {});
       let fullPath;
       try {
@@ -1768,6 +2127,8 @@ const USAGE_FEATURES = {
   instagram: { label: '📸 Instagram video' },
   music_search: { label: '🔍 Musiqa qidirish' },
   music_download: { label: '🎵 Musiqa yuklash' },
+  youtube: { label: '▶️ YouTube video' },
+  youtube_music: { label: '🎵 YouTube video musiqasi' },
 };
 
 // Statistika tizimi qo'shilishidan oldingi foydalanuvchilar va ularning matnlari
@@ -3636,6 +3997,13 @@ bot.on('message', async (msg) => {
     return;
   }
 
+  // --- YouTube video yoki Shorts linki ---
+  const ytId = ytVideoIdFromText(raw);
+  if (ytId) {
+    await showYtPreview(chatId, ytId);
+    return;
+  }
+
   // --- Asosiy tugmalar ---
   if (raw === BTN_TTS) {
     mode.set(chatId, 'tts');
@@ -3821,6 +4189,28 @@ async function handleCallback(q) {
     return;
   }
   if (await handleAdminCallback(chatId, data, msg, answer)) return;
+
+  // --- YouTube video tugmalari ---
+  if (type === 'yv') {
+    await answer();
+    await showYtQuality(chatId, msg, id);
+    return;
+  }
+  if (type === 'ya') {
+    await answer({ text: '⏳ Musiqa ajratib olinmoqda...' });
+    downloadYtAudio(chatId, id).catch((e) => console.error('YouTube musiqa xato:', e.message));
+    return;
+  }
+  if (type === 'yq') {
+    const ytHeight = Number(arg);
+    if (!YT_QUALITIES.includes(ytHeight)) {
+      await answer({ text: 'Sifat noto\'g\'ri tanlandi.' });
+      return;
+    }
+    await answer({ text: '⏳ Yuklanmoqda...' });
+    downloadYtVideo(chatId, id, ytHeight).catch((e) => console.error('YouTube video xato:', e.message));
+    return;
+  }
 
   const s = searches.get(id);
 
