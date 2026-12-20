@@ -26,6 +26,38 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const YTDLP = path.join(__dirname, 'bin', 'yt-dlp');
 
+// YouTube cookies: server IP'si YouTube tomonidan bloklangani uchun yt-dlp'ga
+// tizimga kirgan akkauntning cookies'i kerak bo'ladi.
+// Render'da: YT_COOKIES_BASE64 (cookies.txt ning base64 ko'rinishi) yoki
+// YT_COOKIES (cookies.txt matni) yoki YT_COOKIES_FILE (Render Secret File yo'li).
+const YT_COOKIES_FILE = path.join(os.tmpdir(), 'yt-cookies.txt');
+function ytCookieArgs() {
+  const envFile = process.env.YT_COOKIES_FILE;
+  if (envFile && fs.existsSync(envFile)) return ['--cookies', envFile];
+  if (!fs.existsSync(YT_COOKIES_FILE)) {
+    try {
+      let txt = '';
+      if (process.env.YT_COOKIES_BASE64) {
+        txt = Buffer.from(process.env.YT_COOKIES_BASE64, 'base64').toString('utf8');
+      } else if (process.env.YT_COOKIES) {
+        txt = process.env.YT_COOKIES;
+        if (!/^#\s*(HTTP Cookie File|Netscape)/m.test(txt)) {
+          const dec = Buffer.from(txt.trim(), 'base64').toString('utf8');
+          if (/^#\s*(HTTP Cookie File|Netscape)/m.test(dec)) txt = dec;
+        }
+      }
+      if (!/^#\s*(HTTP Cookie File|Netscape)/m.test(txt)) return [];
+      fs.writeFileSync(YT_COOKIES_FILE, txt, { mode: 0o600 });
+    } catch {
+      return [];
+    }
+  }
+  return ['--cookies', YT_COOKIES_FILE];
+}
+function hasYtCookies() {
+  return ytCookieArgs().length > 0;
+}
+
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const ELEVEN_KEY = process.env.ELEVENLABS_API_KEY;
 const AZURE_KEY = process.env.AZURE_SPEECH_KEY;
@@ -783,6 +815,7 @@ function runYtDlpVideo(url, destPattern, proxy, height, timeoutMs) {
     '--retries', '3',
     '--fragment-retries', '5',
     '--concurrent-fragments', '4',
+    ...ytCookieArgs(),
     '-f', fmt,
     '--merge-output-format', 'mp4',
     ...(proxy ? ['--proxy', proxy] : []),
@@ -970,13 +1003,19 @@ async function downloadYtVideoFile(videoUrl, height, outDir) {
   loadProxyCache();
   const directDir = path.join(outDir, 'direct');
   fs.mkdirSync(directDir, { recursive: true });
-  if (!proxyPool.directBlocked) {
+  const cookies = hasYtCookies();
+  if (cookies || !proxyPool.directBlocked) {
     const res = await runYtDlpVideo(videoUrl, path.join(directDir, 'video.%(ext)s'), null, height, 20 * 60 * 1000);
     const f = res.ok ? findVideoFile(directDir) : null;
-    if (f) return f;
-    if (/not a bot|Sign in to confirm/i.test(res.err || '')) {
+    if (f) {
+      console.log('YouTube video yuklandi: to\'g\'ridan-to\'g\'ri', `${height}p${cookies ? ', cookies bilan' : ''}`);
+      return f;
+    }
+    if (!cookies && /not a bot|Sign in to confirm/i.test(res.err || '')) {
       proxyPool.directBlocked = true;
       console.log('YouTube to\'g\'ridan-to\'g\'ri bloklangan, proxy ishlatamiz');
+    } else {
+      console.error('YouTube to\'g\'ridan-to\'g\'ri yuklab bo\'lmadi:', String(res.err || '').replace(/\s+/g, ' ').slice(-200));
     }
     fs.rmSync(directDir, { recursive: true, force: true });
   }
@@ -1582,6 +1621,7 @@ function runYtDlpDownload(url, destPattern, proxy, timeoutMs) {
     '--no-progress',
     '--socket-timeout', '15',
     '--retries', '3',
+    ...ytCookieArgs(),
     '-f', 'bestaudio[ext=m4a]/bestaudio/best',
     ...(proxy ? ['--proxy', proxy] : []),
     '-o', destPattern,
@@ -1679,12 +1719,16 @@ async function downloadViaProxies(videoUrl, outDir, allowLong = false) {
   const directDir = path.join(outDir, 'direct');
   fs.mkdirSync(directDir, { recursive: true });
 
-  if (!proxyPool.directBlocked) {
-    const directTimeout = allowLong ? 20 * 60 * 1000 : 25000;
+  const cookies = hasYtCookies();
+  if (cookies || !proxyPool.directBlocked) {
+    const directTimeout = cookies ? (allowLong ? 20 * 60 * 1000 : 120000) : allowLong ? 20 * 60 * 1000 : 25000;
     const res = await runYtDlpDownload(videoUrl, path.join(directDir, 'audio.%(ext)s'), null, directTimeout);
     const f = res.ok ? findAudioFile(directDir) : null;
-    if (f) return f;
-    if (/not a bot|Sign in to confirm/i.test(res.err || '')) {
+    if (f) {
+      if (cookies) console.log('YouTube audio yuklandi: to\'g\'ridan-to\'g\'ri, cookies bilan');
+      return f;
+    }
+    if (!cookies && /not a bot|Sign in to confirm/i.test(res.err || '')) {
       proxyPool.directBlocked = true;
       console.log('YouTube to\'g\'ridan-to\'g\'ri bloklangan, proxy ishlatamiz');
     }
@@ -3933,7 +3977,6 @@ bot.onText(/^\/start/, async (msg) => {
       `▶️ YouTube — video yoki Shorts havolasi yuborilsa, muqovasi bilan chiqadi: xohlagan sifatda (144p–1080p) video yuklab beraman yoki videoning musiqasini ajratib beraman. 50 MB dan katta videolar ham qismlarga bo'lib yuboriladi.\n` +
       `${BTN_SETTINGS} — ovoz jinsi, tezligi va harakterini sozlash.\n` +
       `${BTN_FEEDBACK} — taklif yoki murojaatingizni to'g'ridan-to'g'ri adminlarga yuboraman.` +
-      (isAdmin(chatId) ? `\n${BTN_ADMIN} — foydalanuvchilar, statistika va xizmatlar statistikasi.` : '') +
       `\n\nQuyidagi tugmalardan birini tanlang yoki kerakli narsani yozing.`,
     mainKeyboardFor(chatId)
   );
@@ -4386,6 +4429,7 @@ if (PORT) {
 
 await initCloud();
 console.log('Bot ishga tushdi');
+console.log('YouTube cookies:', hasYtCookies() ? 'bor' : 'yo\'q');
 pollLoop();
 // Proxy'larni fonda doim yangilab turamiz
 loadProxyCache();
