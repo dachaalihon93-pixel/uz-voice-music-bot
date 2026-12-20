@@ -708,6 +708,7 @@ async function downloadInstagram(chatId, url) {
     if (media && media.videos.length) {
       await bot.deleteMessage(chatId, wait.message_id).catch(() => {});
       const list = media.videos.slice(0, 10);
+      let okCount = 0;
       for (let i = 0; i < list.length; i++) {
         try {
           const buf = await sendIgByUrl(chatId, list[i]);
@@ -715,26 +716,35 @@ async function downloadInstagram(chatId, url) {
           const opts = i === list.length - 1 ? { reply_markup: mainKeyboardFor(chatId).reply_markup } : {};
           await bot.sendVideo(chatId, buf, opts, { filename });
           sent = true;
+          okCount++;
         } catch (e) {
           console.error('Video yuborish xato:', e.message);
         }
       }
-      if (sent) return;
+      if (sent) {
+        addUsage(chatId, 'instagram', `${url} — ${okCount} ta video`);
+        return;
+      }
     }
 
     if (media && media.images.length) {
       await bot.deleteMessage(chatId, wait.message_id).catch(() => {});
       const list = media.images.slice(0, 10);
+      let okCount = 0;
       for (const iurl of list) {
         try {
           const buf = await sendIgByUrl(chatId, iurl);
           await bot.sendPhoto(chatId, buf);
           sent = true;
+          okCount++;
         } catch (e) {
           console.error('Rasm yuborish xato:', e.message);
         }
       }
-      if (sent) return;
+      if (sent) {
+        addUsage(chatId, 'instagram', `${url} — ${okCount} ta rasm`);
+        return;
+      }
     }
 
     // Zaxira usul: yt-dlp (kuki bilan)
@@ -757,6 +767,7 @@ async function downloadInstagram(chatId, url) {
     } else {
       await bot.sendDocument(chatId, fs.createReadStream(fullPath), { reply_markup: mainKeyboardFor(chatId).reply_markup }, { filename: file });
     }
+    addUsage(chatId, 'instagram', `${url} — 1 ta ${isVideo ? 'video' : 'fayl'}`);
   } catch (e) {
     console.error('Instagram xato:', e.message);
     const reason = /max-filesize|larger than|50 MB/i.test(e.message)
@@ -1527,6 +1538,7 @@ async function musicSearch(chatId, query) {
     if (searches.size > MAX_SEARCHES) {
       searches.delete(searches.keys().next().value);
     }
+    addUsage(chatId, 'music_search', query);
     const p = musicPage(id, 0);
     await bot.editMessageText(p.text, {
       chat_id: chatId,
@@ -1681,6 +1693,11 @@ async function downloadMusic(chatId, item) {
       await bot.sendDocument(chatId, buf, { reply_markup: mainKeyboardFor(chatId).reply_markup }, { filename: file });
     }
     console.log('Audio yuborildi:', item.id, `${Date.now() - tSend}ms`);
+    addUsage(
+      chatId,
+      'music_download',
+      `${item.title}${item.uploader ? ' — ' + item.uploader : ''}${item.url ? '\n' + item.url : ''}`
+    );
   } catch (e) {
     console.error('Musiqa yuklash xato:', e.message);
     const reason = /50 MB|max-filesize|larger than/i.test(e.message)
@@ -1702,6 +1719,7 @@ const DATA_FILE = path.join(__dirname, 'data.json');
 const BTN_ADMIN = '🛠 Admin';
 const BTN_USERS = '👥 Foydalanuvchilar';
 const BTN_STATS = '📊 Statistika';
+const BTN_USAGE = '📈 Xizmatlar statistikasi';
 const BTN_PERMS = '🛡 Admin ruxsatlari';
 const BTN_MSG = '✉️ Xabar yozish';
 const BTN_BCAST = '📢 Barchaga e\'lon';
@@ -1734,6 +1752,18 @@ const history = new Map(); // id -> [{ t, text, s: { speed, gender, character } 
 const HISTORY_MAX = 200;
 const EVENTS_MAX = 3000;
 const TEXTS_PAGE = 8;
+
+// Xizmatlar foydalanish jurnali: id -> [{ t, f (xizmat id), d (tafsilot: link, nom, matn) }]
+// Yangi xizmat qo'shilsa, uning kodi shu yerga yozilmasa ham jurnalga tushadi va statistikada ko'rinadi.
+const usage = new Map();
+const USAGE_MAX = 300;
+const USAGE_FEATURES = {
+  tts: { label: '🎤 Matndan ovozga' },
+  pdf: { label: '📄 Rasmdan PDF ga' },
+  instagram: { label: '📸 Instagram video' },
+  music_search: { label: '🔍 Musiqa qidirish' },
+  music_download: { label: '🎵 Musiqa yuklash' },
+};
 
 // Statistika tizimi qo'shilishidan oldingi foydalanuvchilar va ularning matnlari
 // (Render loglaridan va eski bot.log dan tiklandi)
@@ -1832,6 +1862,43 @@ function addHistory(id, entry) {
   }
 }
 
+function usageLabel(f) {
+  const x = USAGE_FEATURES[f];
+  return x ? x.label : String(f || 'Boshqa');
+}
+
+function cleanUsageDetail(d) {
+  return String(d == null ? '' : d).replace(/\r/g, '').trim().slice(0, 300);
+}
+
+// Har qanday xizmat ishlatilganda chaqiriladi: addUsage(foydalanuvchi, xizmatKodi, tafsilot)
+function addUsage(id, f, d) {
+  id = Number(id);
+  f = String(f || '').trim();
+  if (!id || !f) return;
+  if (!USAGE_FEATURES[f]) USAGE_FEATURES[f] = { label: f };
+  const arr = usage.get(id) || [];
+  arr.push({ t: Date.now(), f, d: cleanUsageDetail(d) });
+  arr.sort((a, b) => a.t - b.t);
+  if (arr.length > USAGE_MAX) arr.splice(0, arr.length - USAGE_MAX);
+  usage.set(id, arr);
+  scheduleSave();
+}
+
+function mergeUsage(id, e) {
+  id = Number(id);
+  if (!id || !e || !e.f || !e.t) return;
+  if (!USAGE_FEATURES[e.f]) USAGE_FEATURES[e.f] = { label: e.f };
+  const arr = usage.get(id) || [];
+  const key = `${e.t}|${e.f}|${cleanUsageDetail(e.d)}`;
+  if (!arr.some((x) => `${x.t}|${x.f}|${cleanUsageDetail(x.d)}` === key)) {
+    arr.push({ t: Number(e.t), f: String(e.f), d: cleanUsageDetail(e.d) });
+    arr.sort((a, b) => a.t - b.t);
+    if (arr.length > USAGE_MAX) arr.splice(0, arr.length - USAGE_MAX);
+    usage.set(id, arr);
+  }
+}
+
 function applyData(d) {
   if (!d || typeof d !== 'object') return;
   for (const [k, v] of Object.entries(d.users || {})) mergeUser(k, v);
@@ -1851,6 +1918,9 @@ function applyData(d) {
   for (const e of d.events || []) addEvent(e);
   for (const [k, arr] of Object.entries(d.texts || {})) {
     for (const h of arr || []) addHistory(k, h);
+  }
+  for (const [k, arr] of Object.entries(d.usage || {})) {
+    for (const e of arr || []) mergeUsage(k, e);
   }
 }
 
@@ -1891,6 +1961,7 @@ function dataObject() {
     left: [...leftUsers],
     events,
     texts: Object.fromEntries(history),
+    usage: Object.fromEntries(usage),
   };
 }
 
@@ -2100,6 +2171,7 @@ function adminKeyboardFor(chatId) {
   const rows = [];
   if (hasPerm(chatId, 'users')) rows.push([{ text: BTN_USERS }]);
   if (hasPerm(chatId, 'stats')) rows.push([{ text: BTN_STATS }]);
+  if (hasPerm(chatId, 'stats')) rows.push([{ text: BTN_USAGE }]);
   if (hasPerm(chatId, 'permissions')) rows.push([{ text: BTN_PERMS }]);
   const comm = [];
   if (hasPerm(chatId, 'message')) comm.push({ text: BTN_MSG });
@@ -2220,19 +2292,68 @@ function totalTextsCount() {
   return n;
 }
 
+function totalUsageCount() {
+  let n = 0;
+  for (const arr of usage.values()) n += arr.length;
+  return n;
+}
+
+function usageTotals() {
+  const counts = new Map(); // f -> { n, users: Set }
+  for (const [id, arr] of usage) {
+    for (const e of arr) {
+      let c = counts.get(e.f);
+      if (!c) {
+        c = { n: 0, users: new Set() };
+        counts.set(e.f, c);
+      }
+      c.n++;
+      c.users.add(Number(id));
+    }
+  }
+  return [...counts.entries()]
+    .map(([f, c]) => ({ f, n: c.n, users: c.users.size }))
+    .sort((a, b) => b.n - a.n);
+}
+
+function recentUsage(limit = 12) {
+  const all = [];
+  for (const [id, arr] of usage) {
+    for (const e of arr) all.push({ id: Number(id), t: e.t, f: e.f, d: e.d });
+  }
+  all.sort((a, b) => b.t - a.t);
+  return all.slice(0, limit);
+}
+
+function usageWho(id) {
+  const u = users.get(Number(id));
+  if (!u) return `ID: ${id}`;
+  return u.username ? `@${u.username}` : u.first_name || 'Nomsiz';
+}
+
+function recentUsageLine(e) {
+  const d = String(e.d || '').replace(/\s+/g, ' ').trim();
+  return `${fmtUz(e.t)} — ${usageLabel(e.f)}: ${usageWho(e.id)}${d ? ' — ' + (d.length > 60 ? d.slice(0, 60) + '…' : d) : ''}`;
+}
+
 function statsSummaryLines() {
   const todayStart = Date.now() - 24 * 60 * 60 * 1000;
   const inToday = events.filter((e) => e.type === 'in' && e.t >= todayStart).length;
   const outToday = events.filter((e) => e.type === 'out' && e.t >= todayStart).length;
   const totalIn = events.filter((e) => e.type === 'in').length;
   const totalOut = events.filter((e) => e.type === 'out').length;
-  return (
+  let text =
     `👥 Jami foydalanuvchilar: ${users.size} ta\n` +
     `🆕 Kirdi (24 soat): ${inToday} ta · (jami: ${totalIn} ta)\n` +
     `🚪 Chiqdi (24 soat): ${outToday} ta · (jami: ${totalOut} ta)\n` +
     `🚫 Bloklangan: ${blockedUsers.size} ta\n` +
-    `🎤 Yozilgan matnlar: ${totalTextsCount()} ta\n`
-  );
+    `🎤 Yozilgan matnlar: ${totalTextsCount()} ta\n`;
+  const totals = usageTotals();
+  if (totals.length) {
+    text += `📈 Xizmatlardan foydalanish: ${totalUsageCount()} ta\n`;
+    for (const x of totals) text += `   • ${usageLabel(x.f)}: ${x.n} ta\n`;
+  }
+  return text;
 }
 
 function statsListContent(page) {
@@ -2323,6 +2444,7 @@ function statsUserTextsContent(page, idx, tpage) {
       { text: '➡️', callback_data: `astu:${page}:${idx}:${tpage + 1}` },
     ]);
   }
+  rows.push([{ text: '📈 Xizmatlar tarixi', callback_data: `afsu:${page}:${idx}:0` }]);
   rows.push([{ text: BTN_BACK, callback_data: `ast:${page}` }]);
   return { text, rows };
 }
@@ -2331,6 +2453,105 @@ async function sendStatsList(chatId, page, hint) {
   const c = statsListContent(page);
   const text = hint ? `${hint}\n\n${c.text}` : c.text;
   await bot.sendMessage(chatId, text, { reply_markup: { inline_keyboard: c.rows } });
+}
+
+// ---------- Xizmatlar statistikasi (barcha xizmatlar bo'yicha) ----------
+function usageStatsContent(page) {
+  const all = sortedUsers();
+  const totalPages = Math.max(1, Math.ceil(all.length / USERS_PAGE));
+  page = Math.max(0, Math.min(Number(page) || 0, totalPages - 1));
+  const slice = all.slice(page * USERS_PAGE, page * USERS_PAGE + USERS_PAGE);
+  const totals = usageTotals();
+  let text =
+    `📈 Xizmatlar statistikasi\n\n` +
+    `Jami foydalanish: ${totalUsageCount()} ta\n`;
+  if (!totals.length) {
+    text += '\nHozircha xizmatlardan foydalanish qayd etilmagan.\n';
+  } else {
+    text += "\nXizmatlar bo'yicha:\n";
+    for (const x of totals) text += `• ${usageLabel(x.f)}: ${x.n} ta (${x.users} foydalanuvchi)\n`;
+  }
+  text += "\n🕒 So'nggi foydalanish:\n";
+  const recent = recentUsage(12);
+  text += recent.length ? recent.map(recentUsageLine).join('\n') : "Hozircha yozuvlar yo'q.";
+  if (!all.length) {
+    text += '\n\nFoydalanuvchilar hali yo\'q.';
+    return { text, rows: [[{ text: BTN_BACK, callback_data: 'astb' }]], page };
+  }
+  text += `\n\n👥 Foydalanuvchilar (${all.length} ta) — tarixini ko'rish uchun raqamni bosing:\n`;
+  slice.forEach((u, i) => {
+    const n = page * USERS_PAGE + i + 1;
+    const cnt = (usage.get(u.id) || []).length;
+    text += `${n}. ${userLabel(u)} — ID: ${u.id} · xizmatlar: ${cnt} ta\n`;
+  });
+  const rows = [];
+  let row = [];
+  slice.forEach((_, i) => {
+    row.push({ text: String(page * USERS_PAGE + i + 1), callback_data: `afsu:${page}:${i}:0` });
+    if (row.length === 5) {
+      rows.push(row);
+      row = [];
+    }
+  });
+  if (row.length) rows.push(row);
+  if (totalPages > 1) {
+    rows.push([
+      { text: '⬅️', callback_data: `afsp:${page - 1}` },
+      { text: `${page + 1}/${totalPages}`, callback_data: 'anoop' },
+      { text: '➡️', callback_data: `afsp:${page + 1}` },
+    ]);
+  }
+  rows.push([{ text: BTN_BACK, callback_data: 'astb' }]);
+  return { text, rows, page };
+}
+
+function userUsageContent(page, idx, upage) {
+  const u = selectedUser(page, idx);
+  if (!u) return null;
+  const all = (usage.get(u.id) || []).slice().reverse();
+  const totalPages = Math.max(1, Math.ceil(all.length / USERS_PAGE));
+  upage = Math.max(0, Math.min(Number(upage) || 0, totalPages - 1));
+  const slice = all.slice(upage * USERS_PAGE, upage * USERS_PAGE + USERS_PAGE);
+  const counts = new Map();
+  for (const e of all) counts.set(e.f, (counts.get(e.f) || 0) + 1);
+  let text =
+    `📈 ${userLabel(u)} — xizmatlar tarixi\n` +
+    `ID: ${u.id}\n` +
+    `Jami foydalanish: ${all.length} ta\n\n`;
+  if (!all.length) {
+    text += 'Bu foydalanuvchi hali xizmatlardan foydalanmagan.\n';
+  } else {
+    text += "Xizmatlar bo'yicha:\n";
+    for (const [f, n] of [...counts.entries()].sort((a, b) => b[1] - a[1])) {
+      text += `• ${usageLabel(f)}: ${n} ta\n`;
+    }
+    text += "\n🕒 Foydalanish tarixi (link/matnni alohida olish uchun raqamni bosing):\n";
+    slice.forEach((e, i) => {
+      const n = upage * USERS_PAGE + i + 1;
+      const d = String(e.d || '').replace(/\s+/g, ' ').trim();
+      text += `${n}. ${fmtUz(e.t)} — ${usageLabel(e.f)}${d ? ' — ' + (d.length > 70 ? d.slice(0, 70) + '…' : d) : ''}\n`;
+    });
+  }
+  const rows = [];
+  let row = [];
+  slice.forEach((e, i) => {
+    const gi = upage * USERS_PAGE + i;
+    row.push({ text: String(gi + 1), callback_data: `afsd:${u.id}:${upage}:${gi}` });
+    if (row.length === 5) {
+      rows.push(row);
+      row = [];
+    }
+  });
+  if (row.length) rows.push(row);
+  if (totalPages > 1) {
+    rows.push([
+      { text: '⬅️', callback_data: `afsu:${page}:${idx}:${upage - 1}` },
+      { text: `${upage + 1}/${totalPages}`, callback_data: 'anoop' },
+      { text: '➡️', callback_data: `afsu:${page}:${idx}:${upage + 1}` },
+    ]);
+  }
+  rows.push([{ text: BTN_BACK, callback_data: `afsp:${page}` }]);
+  return { text, rows };
 }
 
 function permsScreenContent(targetId, page, idx) {
@@ -2640,7 +2861,7 @@ async function handleAdminInput(msg, chatId, raw, text) {
         await bot.sendMessage(chatId, 'Bosh menyu. Tugmalardan birini tanlang:', mainKeyboardFor(chatId));
         return true;
       }
-      if (raw === BTN_SETTINGS || raw === BTN_TTS || raw === BTN_FEEDBACK || raw === BTN_PDF) {
+      if (raw === BTN_SETTINGS || raw === BTN_TTS || raw === BTN_FEEDBACK || raw === BTN_PDF || raw === BTN_USAGE) {
         mode.set(chatId, 'main');
         return false;
       }
@@ -2652,6 +2873,12 @@ async function handleAdminInput(msg, chatId, raw, text) {
       if (raw === BTN_STATS) {
         if (!hasPerm(chatId, 'stats')) { await bot.sendMessage(chatId, NO_PERM_TEXT); return true; }
         await sendStatsList(chatId, 0);
+        return true;
+      }
+      if (raw === BTN_USAGE) {
+        if (!hasPerm(chatId, 'stats')) { await bot.sendMessage(chatId, NO_PERM_TEXT); return true; }
+        const c = usageStatsContent(0);
+        await bot.sendMessage(chatId, c.text, { reply_markup: { inline_keyboard: c.rows } });
         return true;
       }
       if (raw === BTN_PERMS) {
@@ -2758,7 +2985,7 @@ async function handleAdminCallback(chatId, data, msg, answer) {
       })
       .catch(() => {});
   };
-  const adminTypes = ['aul', 'aus', 'aums', 'aum', 'aub', 'aua', 'aue', 'aur', 'aurx', 'apv', 'aup', 'ast', 'astb', 'astu', 'asv', 'mcok', 'mcno', 'mcd', 'mcy', 'mcdelno', 'anoop'];
+  const adminTypes = ['aul', 'aus', 'aums', 'aum', 'aub', 'aua', 'aue', 'aur', 'aurx', 'apv', 'aup', 'ast', 'astb', 'astu', 'asv', 'afsp', 'afsu', 'afsd', 'mcok', 'mcno', 'mcd', 'mcy', 'mcdelno', 'anoop'];
   if (!adminTypes.includes(type)) return false;
   if (type === 'anoop') { await answer(); return true; }
   const needPerm = (perm) => !hasPerm(chatId, perm);
@@ -2800,6 +3027,36 @@ async function handleAdminCallback(chatId, data, msg, answer) {
       if (!c) { await answer({ text: 'Foydalanuvchi topilmadi.' }); return true; }
       await answer();
       await edit(c.text, c.rows);
+      return true;
+    }
+    if (type === 'afsp') {
+      if (needPerm('stats')) { await answer({ text: NO_PERM_TEXT }); return true; }
+      const c = usageStatsContent(parts[1]);
+      await answer();
+      await edit(c.text, c.rows);
+      return true;
+    }
+    if (type === 'afsu') {
+      if (needPerm('stats')) { await answer({ text: NO_PERM_TEXT }); return true; }
+      const c = userUsageContent(parts[1], parts[2], parts[3] || 0);
+      if (!c) { await answer({ text: 'Foydalanuvchi topilmadi.' }); return true; }
+      await answer();
+      await edit(c.text, c.rows);
+      return true;
+    }
+    if (type === 'afsd') {
+      if (needPerm('stats')) { await answer({ text: NO_PERM_TEXT }); return true; }
+      const uid = Number(parts[1]);
+      const gi = Number(parts[3]);
+      const list = (usage.get(uid) || []).slice().reverse();
+      const item = list[gi];
+      if (!item) { await answer({ text: 'Yozuv topilmadi.' }); return true; }
+      await answer();
+      const u = users.get(uid);
+      await bot.sendMessage(
+        chatId,
+        `📈 ${usageLabel(item.f)} (${u ? userLabel(u) : uid} · ${fmtUz(item.t)}):\n\n${item.d || '—'}`
+      );
       return true;
     }
     if (type === 'asv') {
@@ -3170,6 +3427,7 @@ async function processPdfToSend(chatId, images, title, fileName) {
       { filename: fileName, contentType: 'application/pdf' }
     );
     mode.set(chatId, 'main');
+    addUsage(chatId, 'pdf', `${fileName} — ${images.length} bet`);
   } catch (e) {
     console.error('PDF xato:', e.message);
     mode.set(chatId, 'main');
@@ -3479,6 +3737,7 @@ bot.on('message', async (msg) => {
         text: raw,
         s: { speed: stNow.speed, voice: stNow.voice, character: stNow.character, format: stNow.format },
       });
+      addUsage(chatId, 'tts', raw);
       scheduleSave();
       await bot.deleteMessage(chatId, wait.message_id).catch(() => {});
       if (stNow.format === 'mp3') {
