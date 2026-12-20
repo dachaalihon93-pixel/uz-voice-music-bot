@@ -164,6 +164,29 @@ const VOICES = [
 ];
 const GENDER_TO_VOICE = { male: 'jasur', female: 'dilnoza' };
 
+// Edge TTS (Microsoft) o'zbekcha tabiiy ovozlari: nom -> ovoz, balandlik (Hz) va tezlik (%)
+const VOICE_EDGE = {
+  jasur: { voice: 'uz-UZ-SardorNeural', pitch: 0, rate: 0 },
+  sardor: { voice: 'uz-UZ-SardorNeural', pitch: 18, rate: 4 },
+  boboy: { voice: 'uz-UZ-SardorNeural', pitch: -12, rate: -8 },
+  dilnoza: { voice: 'uz-UZ-MadinaNeural', pitch: 0, rate: 0 },
+  malika: { voice: 'uz-UZ-MadinaNeural', pitch: 18, rate: 4 },
+  buvi: { voice: 'uz-UZ-MadinaNeural', pitch: -12, rate: -8 },
+  monster: { voice: 'uz-UZ-SardorNeural', pitch: -30, rate: -6 },
+  alvasti: { voice: 'uz-UZ-MadinaNeural', pitch: 10, rate: -8 },
+};
+
+// Harakter va tezlikning Edge TTS ovoziga ta'siri
+const CHARACTER_EDGE = {
+  normal: { pitch: 0, rate: 0, volume: 0 },
+  soft: { pitch: -4, rate: -4, volume: -5 },
+  kind: { pitch: 3, rate: -5, volume: 0 },
+  happy: { pitch: 8, rate: 5, volume: 5 },
+  sad: { pitch: -8, rate: -12, volume: -5 },
+  angry: { pitch: 4, rate: 8, volume: 10 },
+};
+const SPEED_EDGE_RATE = { slow: -10, normal: 0, fast: 12 };
+
 // Har bir harakter uchun tabiiy ovoz yo'nalishi (Eleven v4 audio teglari),
 // o'ziga mos "hmm" tovushi, chuqur nafas belgisi va ovoz sozlamalari
 const CHARACTERS = [
@@ -498,8 +521,95 @@ async function elevenTTS(text, userSettings) {
   throw new Error('ElevenLabs: so\'rov qabul qilinmadi');
 }
 
+// ---------- Edge TTS: o'zbekcha tabiiy ovoz (bepul) ----------
+const EDGE_TTS_PY = process.env.EDGE_TTS_PYTHON || 'python3';
+
+function edgeProsody(userSettings) {
+  const st = normalizeSettings(userSettings);
+  const voiceOpt = VOICES.find((v) => v.id === st.voice) || VOICES.find((v) => v.id === DEFAULTS.voice);
+  const charOpt = CHARACTERS.find((c) => c.id === st.character) || CHARACTERS[0];
+  const ve = VOICE_EDGE[voiceOpt.id] || { voice: 'uz-UZ-SardorNeural', pitch: 0, rate: 0 };
+  const ce = CHARACTER_EDGE[charOpt.id] || { pitch: 0, rate: 0, volume: 0 };
+  const speedRate = SPEED_EDGE_RATE[st.speed] ?? 0;
+  const pitch = Math.max(-45, Math.min(45, Math.round(ve.pitch + ce.pitch)));
+  const rate = Math.max(-30, Math.min(40, Math.round(ve.rate + ce.rate + speedRate)));
+  const volume = Math.max(-20, Math.min(20, Math.round(ce.volume || 0)));
+  const sgn = (n) => (n >= 0 ? '+' : '') + n;
+  return {
+    voice: ve.voice,
+    pitch: `${sgn(pitch)}Hz`,
+    rate: `${sgn(rate)}%`,
+    volume: `${sgn(volume)}%`,
+  };
+}
+
+function convertMp3ToOgg(src, dest) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'ffmpeg',
+      ['-y', '-i', src, '-vn', '-c:a', 'libopus', '-b:a', '48k', '-ar', '48000', '-ac', '1', '-application', 'voip', dest],
+      { timeout: 60000, maxBuffer: 2 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err) reject(new Error(String(stderr || err.message || '').trim().slice(-200)));
+        else resolve(dest);
+      }
+    );
+  });
+}
+
+// O'zbek tiliga moslashgan tabiiy ovoz. Xato bo'lsa zaxira ovozga (Azure/ElevenLabs) o'tamiz.
+async function edgeTTS(text, userSettings) {
+  const st = normalizeSettings(userSettings);
+  const p = edgeProsody(st);
+  const clean = String(text || '').trim();
+  if (!clean) throw new Error('Edge TTS: matn bo\'sh');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'edge-tts-'));
+  const textFile = path.join(dir, 'matn.txt');
+  const rawMp3 = path.join(dir, 'ovoz.mp3');
+  try {
+    fs.writeFileSync(textFile, clean, 'utf8');
+    await new Promise((resolve, reject) => {
+      execFile(
+        EDGE_TTS_PY,
+        [
+          '-m', 'edge_tts',
+          '--voice', p.voice,
+          `--rate=${p.rate}`,
+          `--pitch=${p.pitch}`,
+          `--volume=${p.volume}`,
+          '--file', textFile,
+          '--write-media', rawMp3,
+          '--no-progress',
+        ],
+        { timeout: 120000, maxBuffer: 4 * 1024 * 1024 },
+        (err, stdout, stderr) => {
+          if (err) reject(new Error(`Edge TTS: ${String(stderr || err.message || '').trim().slice(-200)}`));
+          else resolve();
+        }
+      );
+    });
+    if (!fs.existsSync(rawMp3) || fs.statSync(rawMp3).size < 500) throw new Error('Edge TTS: audio bo\'sh');
+    if (st.format === 'voice') {
+      const ogg = path.join(dir, 'ovoz.ogg');
+      await convertMp3ToOgg(rawMp3, ogg);
+      return fs.readFileSync(ogg);
+    }
+    return fs.readFileSync(rawMp3);
+  } finally {
+    fs.rm(dir, { recursive: true, force: true }, () => {});
+  }
+}
+
 async function textToSpeech(text, chatId) {
   const userSettings = getSettings(chatId);
+  // Avval o'zbekcha tabiiy ovoz (Edge TTS). Ishlamasa — Azure yoki ElevenLabs.
+  if (process.env.DISABLE_EDGE_TTS !== '1') {
+    try {
+      return await edgeTTS(text, userSettings);
+    } catch (e) {
+      console.error('Edge TTS xato, zaxira ovozga o\'tamiz:', e.message);
+    }
+  }
   if (AZURE_KEY && AZURE_REGION) return azureTTS(text);
   return elevenTTS(text, userSettings);
 }
@@ -915,11 +1025,12 @@ function runYtDlpVideo(url, destPattern, proxy, height, timeoutMs) {
     '--no-playlist',
     '--no-warnings',
     '--no-progress',
-    '--socket-timeout', '10',
-    '--retries', '1',
+    '--socket-timeout', '15',
+    '--retries', '3',
+    '--fragment-retries', '5',
+    '--concurrent-fragments', '4',
     '-f', fmt,
     '--merge-output-format', 'mp4',
-    '--max-filesize', '49M',
     ...(proxy ? ['--proxy', proxy] : []),
     '-o', destPattern,
     url,
@@ -952,59 +1063,192 @@ function findVideoFile(dir) {
   }
 }
 
-// Videoni proxylar orqali yt-dlp bilan tanlangan sifatda yuklaydi
+const TG_UPLOAD_LIMIT = 50 * 1024 * 1024;
+const SPLIT_TARGET_BYTES = 42 * 1024 * 1024; // har bir qism ~42 MB (50 MB dan xavfsiz past)
+
+function probeDuration(file) {
+  return new Promise((resolve) => {
+    execFile(
+      'ffprobe',
+      ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', file],
+      { timeout: 30000 },
+      (err, stdout) => {
+        const d = parseFloat(String(stdout || '').trim());
+        resolve(!err && Number.isFinite(d) && d > 0 ? d : 0);
+      }
+    );
+  });
+}
+
+function cutMediaPart(src, dest, start, dur, audioOnly = false) {
+  return new Promise((resolve, reject) => {
+    const args = ['-y', '-hide_banner', '-loglevel', 'error'];
+    if (start > 0) args.push('-ss', start.toFixed(3));
+    args.push('-i', src, '-t', dur.toFixed(3));
+    if (audioOnly) args.push('-vn');
+    else args.push('-map', '0');
+    args.push('-c', 'copy', '-avoid_negative_ts', 'make_zero', dest);
+    execFile('ffmpeg', args, { timeout: 300000, maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) reject(new Error(String(stderr || err.message || '').trim().slice(-300)));
+      else resolve(dest);
+    });
+  });
+}
+
+// 50 MB dan katta faylni ~42 MB li qismlarga bo'lib, birma-bir qaytaradi.
+// Har bir qism yuborilgandan keyin o'chiriladi, shuning uchun disk tejaladi.
+async function* iterateMediaParts(src, partsDir, baseName, ext, audioOnly = false) {
+  const stat = fs.statSync(src);
+  if (stat.size <= TG_UPLOAD_LIMIT) {
+    yield { file: src, index: 1 };
+    return;
+  }
+  const duration = await probeDuration(src);
+  if (!duration) throw new Error('Fayl davomiyligi aniqlanmadi');
+  const bytesPerSec = stat.size / duration;
+  const targetDur = Math.max(3, Math.floor((SPLIT_TARGET_BYTES / bytesPerSec) * 0.92));
+  let start = 0;
+  let index = 1;
+  while (start < duration - 0.5) {
+    let dur = Math.min(targetDur, duration - start);
+    let partFile = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const dest = path.join(partsDir, `${baseName}-${index}.${ext}`);
+      await cutMediaPart(src, dest, start, dur, audioOnly);
+      if (fs.existsSync(dest) && fs.statSync(dest).size <= TG_UPLOAD_LIMIT) {
+        partFile = dest;
+        break;
+      }
+      fs.rmSync(dest, { force: true });
+      dur = Math.floor(dur * 0.7);
+      if (dur < 2) break;
+    }
+    if (!partFile) throw new Error('Qism hajmi 50 MB dan oshdi');
+    start += dur;
+    yield { file: partFile, index: index++ };
+  }
+}
+
+async function sendVideoInParts(chatId, file, meta, height, status) {
+  const name = safeFileName(meta.title, 60);
+  const ext = (path.extname(file).slice(1) || 'mp4').toLowerCase();
+  const partsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ytparts-'));
+  let sent = 0;
+  try {
+    if (status) {
+      await bot
+        .editMessageText('✂️ Video 50 MB dan katta. Qismlarga bo\'lib yuboraman...', {
+          chat_id: chatId,
+          message_id: status.message_id,
+        })
+        .catch(() => {});
+    }
+    for await (const part of iterateMediaParts(file, partsDir, 'qism', ext)) {
+      sent++;
+      if (sent === 1 && status) await bot.deleteMessage(chatId, status.message_id).catch(() => {});
+      const caption = `🎬 ${meta.title}\n📺 ${height}p · ${sent}-qism`.slice(0, 1000);
+      const filename = `${name} - ${height}p - ${sent}-qism.${ext}`;
+      try {
+        await bot.sendVideo(
+          chatId,
+          fs.createReadStream(part.file),
+          { caption, supports_streaming: true },
+          { filename }
+        );
+      } catch (e) {
+        console.error('Video qism yuborish xato:', e.message);
+        await bot.sendDocument(chatId, fs.createReadStream(part.file), { caption }, { filename });
+      }
+      if (part.file !== file) fs.rmSync(part.file, { force: true });
+    }
+    await bot
+      .sendMessage(chatId, `✅ Video ${sent} ta qismda yuborildi.`, {
+        reply_markup: mainKeyboardFor(chatId).reply_markup,
+      })
+      .catch(() => {});
+  } finally {
+    fs.rmSync(partsDir, { recursive: true, force: true });
+  }
+  return sent;
+}
+
+async function sendAudioInParts(chatId, file, meta, ext, status) {
+  const name = safeFileName(meta.title, 60);
+  const safeExt = ext || 'mp3';
+  const partsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ytaparts-'));
+  let sent = 0;
+  try {
+    if (status) await bot.deleteMessage(chatId, status.message_id).catch(() => {});
+    for await (const part of iterateMediaParts(file, partsDir, 'qism', safeExt, true)) {
+      sent++;
+      const caption = `🎵 ${meta.title}\n📦 ${sent}-qism`.slice(0, 1000);
+      const filename = `${name} - ${sent}-qism.${safeExt}`;
+      try {
+        await bot.sendAudio(
+          chatId,
+          fs.createReadStream(part.file),
+          {
+            title: `${meta.title} (${sent}-qism)`.slice(0, 64),
+            performer: (meta.uploader || '').slice(0, 64),
+            caption,
+          },
+          { filename, contentType: safeExt === 'mp3' ? 'audio/mpeg' : 'audio/mp4' }
+        );
+      } catch (e) {
+        console.error('Musiqa qism yuborish xato:', e.message);
+        await bot.sendDocument(chatId, fs.createReadStream(part.file), { caption }, { filename });
+      }
+      if (part.file !== file) fs.rmSync(part.file, { force: true });
+    }
+    await bot
+      .sendMessage(chatId, `✅ Musiqa ${sent} ta qismda yuborildi.`, {
+        reply_markup: mainKeyboardFor(chatId).reply_markup,
+      })
+      .catch(() => {});
+  } finally {
+    fs.rmSync(partsDir, { recursive: true, force: true });
+  }
+  return sent;
+}
+
+// Videoni proxylar orqali yt-dlp bilan tanlangan sifatda yuklaydi (hajm chegarasi yo'q)
 async function downloadYtVideoFile(videoUrl, height, outDir) {
   loadProxyCache();
   const directDir = path.join(outDir, 'direct');
   fs.mkdirSync(directDir, { recursive: true });
   if (!proxyPool.directBlocked) {
-    const res = await runYtDlpVideo(videoUrl, path.join(directDir, 'video.%(ext)s'), null, height, 30000);
+    const res = await runYtDlpVideo(videoUrl, path.join(directDir, 'video.%(ext)s'), null, height, 20 * 60 * 1000);
     const f = res.ok ? findVideoFile(directDir) : null;
     if (f) return f;
     if (/not a bot|Sign in to confirm/i.test(res.err || '')) {
       proxyPool.directBlocked = true;
       console.log('YouTube to\'g\'ridan-to\'g\'ri bloklangan, proxy ishlatamiz');
     }
+    fs.rmSync(directDir, { recursive: true, force: true });
   }
 
-  const deadline = Date.now() + 110000;
-  while (Date.now() < deadline) {
-    const proxies = (await ensureFreshProxies(1, 6000)).slice(0, 3);
-    if (!proxies.length) continue;
-    const attempts = proxies.map((proxy, i) => {
-      const dir = path.join(outDir, `p${Date.now()}_${i}`);
-      fs.mkdirSync(dir, { recursive: true });
-      const p = runYtDlpVideo(videoUrl, path.join(dir, 'video.%(ext)s'), proxy, height, 60000);
-      p.catch(() => {});
-      return { proxy, p, dir };
-    });
-    let winner;
-    try {
-      winner = await Promise.any(
-        attempts.map((a) =>
-          a.p.then((res) => {
-            const f = res.ok ? findVideoFile(a.dir) : null;
-            if (!f) throw Object.assign(new Error('fail'), { err: res.err });
-            return { ...a, file: f };
-          })
-        )
-      );
-    } catch {}
-    if (winner) {
-      for (const a of attempts) {
-        if (a !== winner) {
-          try { a.p.child && a.p.child.kill('SIGKILL'); } catch {}
-        }
-      }
-      console.log('YouTube video yuklandi:', `${height}p, proxy: ${winner.proxy}`);
-      return winner.file;
+  const deadline = Date.now() + 45 * 60 * 1000;
+  let tries = 0;
+  while (Date.now() < deadline && tries < 5) {
+    const proxies = await ensureFreshProxies(1, 8000);
+    if (!proxies.length) {
+      await new Promise((r) => setTimeout(r, 1000));
+      continue;
     }
-    const results = await Promise.allSettled(attempts.map((a) => a.p));
-    results.forEach((r, i) => {
-      const reason = r.status === 'fulfilled' ? r.value.err : r.reason && r.reason.message;
-      console.error('Video proxy ishlamadi:', attempts[i].proxy, String(reason || '').replace(/\s+/g, ' ').slice(-160));
-      markProxyFailed(attempts[i].proxy);
-    });
+    const proxy = proxies[0];
+    const dir = path.join(outDir, `p${Date.now()}_${tries}`);
+    fs.mkdirSync(dir, { recursive: true });
+    const timeout = Math.min(12 * 60 * 1000, Math.max(30000, deadline - Date.now()));
+    const res = await runYtDlpVideo(videoUrl, path.join(dir, 'video.%(ext)s'), proxy, height, timeout);
+    const f = res.ok ? findVideoFile(dir) : null;
+    if (f) {
+      console.log('YouTube video yuklandi:', `${height}p, proxy: ${proxy}`);
+      return f;
+    }
+    console.error('Video proxy ishlamadi:', proxy, String(res.err || '').replace(/\s+/g, ' ').slice(-160));
+    markProxyFailed(proxy);
+    fs.rmSync(dir, { recursive: true, force: true });
+    tries++;
   }
   throw new Error('YouTube video yuklab bo\'lmadi');
 }
@@ -1013,21 +1257,28 @@ async function downloadYtVideo(chatId, id, height) {
   const key = `ytv:${chatId}:${id}:${height}`;
   if (activeDownloads.has(key)) return;
   activeDownloads.add(key);
-  const status = await bot.sendMessage(chatId, `⏳ ${height}p video yuklanmoqda...`).catch(() => null);
+  const status = await bot
+    .sendMessage(chatId, `⏳ ${height}p video yuklanmoqda... Katta video bir necha daqiqa olishi mumkin.`)
+    .catch(() => null);
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ytv-'));
   try {
     const meta = await getYtMeta(id);
     const file = await downloadYtVideoFile(meta.url, height, outDir);
     const stat = fs.statSync(file);
-    if (stat.size > 50 * 1024 * 1024) throw new Error('Video hajmi 50 MB dan katta');
-    const buf = fs.readFileSync(file);
-    if (status) await bot.deleteMessage(chatId, status.message_id).catch(() => {});
     const name = safeFileName(meta.title, 60);
+    if (stat.size > TG_UPLOAD_LIMIT) {
+      console.log('YouTube video katta:', `${height}p,`, `${(stat.size / 1048576).toFixed(1)} MB`);
+      const parts = await sendVideoInParts(chatId, file, meta, height, status);
+      addUsage(chatId, 'youtube', `${meta.title}\n${meta.url} — ${height}p (${parts} qism)`);
+      return;
+    }
+    if (status) await bot.deleteMessage(chatId, status.message_id).catch(() => {});
     await bot.sendVideo(
       chatId,
-      buf,
+      fs.createReadStream(file),
       {
         caption: `🎬 ${meta.title}\n📺 ${height}p`.slice(0, 1000),
+        supports_streaming: true,
         reply_markup: mainKeyboardFor(chatId).reply_markup,
       },
       { filename: `${name} - ${height}p.mp4` }
@@ -1035,11 +1286,13 @@ async function downloadYtVideo(chatId, id, height) {
     addUsage(chatId, 'youtube', `${meta.title}\n${meta.url} — ${height}p`);
   } catch (e) {
     console.error('YouTube video xato:', e.message);
-    const reason = /50 MB|max-filesize|larger than/i.test(e.message || '')
-      ? 'Video hajmi 50 MB dan katta. Pastroq sifatni tanlab ko\'ring.'
+    const reason = /davomiyligi|qism hajmi/i.test(e.message || '')
+      ? 'Videoni qismlarga bo\'lib bo\'lmadi. Boshqa sifatni tanlab ko\'ring.'
       : 'Videoni yuklab bo\'lmadi. Boshqa sifatni tanlab ko\'ring yoki keyinroq urinib ko\'ring.';
     if (status) {
-      await bot.editMessageText(`❌ ${reason}`, { chat_id: chatId, message_id: status.message_id }).catch(() => {});
+      await bot
+        .editMessageText(`❌ ${reason}`, { chat_id: chatId, message_id: status.message_id })
+        .catch(() => bot.sendMessage(chatId, `❌ ${reason}`).catch(() => {}));
     } else {
       await bot.sendMessage(chatId, `❌ ${reason}`).catch(() => {});
     }
@@ -1074,6 +1327,7 @@ async function downloadYtAudio(chatId, metaOrId) {
     .sendMessage(chatId, `⏳ ${meta.title} musiqasi ajratib olinmoqda...`.slice(0, 200))
     .catch(() => null);
   let outDir = null;
+  let bigDir = null;
   try {
     const item = {
       id,
@@ -1083,7 +1337,8 @@ async function downloadYtAudio(chatId, metaOrId) {
       duration: meta.duration || 0,
       source: 'youtube',
     };
-    let fullPath = cachePathFor(item) || (await ensureAudio(item, true));
+    let fullPath = cachePathFor(item) || (await ensureAudio(item, true, true));
+    if (fullPath.includes('musbig-')) bigDir = path.dirname(fullPath);
     let ext = path.extname(fullPath).slice(1).toLowerCase();
     if (ext !== 'mp3' && ext !== 'm4a') {
       outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'yta-'));
@@ -1097,14 +1352,22 @@ async function downloadYtAudio(chatId, metaOrId) {
       }
     }
     const stat = fs.statSync(fullPath);
-    if (stat.size > 50 * 1024 * 1024) throw new Error('Musiqa hajmi 50 MB dan katta');
+    if (stat.size > TG_UPLOAD_LIMIT) {
+      console.log('YouTube musiqa katta:', `${(stat.size / 1048576).toFixed(1)} MB, qismlarga bo'lamiz`);
+      const parts = await sendAudioInParts(chatId, fullPath, meta, ext, status);
+      addUsage(
+        chatId,
+        'youtube_music',
+        `${meta.title}${meta.uploader ? ' — ' + meta.uploader : ''}\n${meta.url} (${parts} qism)`
+      );
+      return;
+    }
     if (status) await bot.deleteMessage(chatId, status.message_id).catch(() => {});
-    const buf = fs.readFileSync(fullPath);
     const name = safeFileName(meta.title, 60);
     if (ext === 'mp3' || ext === 'm4a') {
       await bot.sendAudio(
         chatId,
-        buf,
+        fs.createReadStream(fullPath),
         {
           title: meta.title.slice(0, 64),
           performer: (meta.uploader || '').slice(0, 64),
@@ -1116,7 +1379,7 @@ async function downloadYtAudio(chatId, metaOrId) {
     } else {
       await bot.sendDocument(
         chatId,
-        buf,
+        fs.createReadStream(fullPath),
         { reply_markup: mainKeyboardFor(chatId).reply_markup },
         { filename: `${name}.${ext || 'mp3'}` }
       );
@@ -1124,16 +1387,19 @@ async function downloadYtAudio(chatId, metaOrId) {
     addUsage(chatId, 'youtube_music', `${meta.title}${meta.uploader ? ' — ' + meta.uploader : ''}\n${meta.url}`);
   } catch (e) {
     console.error('YouTube musiqa xato:', e.message);
-    const reason = /50 MB/i.test(e.message || '')
-      ? 'Musiqa hajmi 50 MB dan katta.'
+    const reason = /davomiyligi|qism hajmi/i.test(e.message || '')
+      ? 'Musiqani qismlarga bo\'lib bo\'lmadi. Keyinroq qayta urinib ko\'ring.'
       : 'Musiqani ajratib bo\'lmadi. Keyinroq qayta urinib ko\'ring.';
     if (status) {
-      await bot.editMessageText(`❌ ${reason}`, { chat_id: chatId, message_id: status.message_id }).catch(() => {});
+      await bot
+        .editMessageText(`❌ ${reason}`, { chat_id: chatId, message_id: status.message_id })
+        .catch(() => bot.sendMessage(chatId, `❌ ${reason}`).catch(() => {}));
     } else {
       await bot.sendMessage(chatId, `❌ ${reason}`).catch(() => {});
     }
   } finally {
     if (outDir) fs.rm(outDir, { recursive: true, force: true }, () => {});
+    if (bigDir) fs.rm(bigDir, { recursive: true, force: true }, () => {});
     activeDownloads.delete(key);
   }
 }
@@ -1560,10 +1826,9 @@ function runYtDlpDownload(url, destPattern, proxy, timeoutMs) {
     '--no-playlist',
     '--no-warnings',
     '--no-progress',
-    '--socket-timeout', '8',
-    '--retries', '1',
+    '--socket-timeout', '15',
+    '--retries', '3',
     '-f', 'bestaudio[ext=m4a]/bestaudio/best',
-    '--max-filesize', '49M',
     ...(proxy ? ['--proxy', proxy] : []),
     '-o', destPattern,
     url,
@@ -1655,19 +1920,46 @@ async function downloadFromSoundCloud(title, outDir) {
 }
 
 // Zaxira usul: proxylar orqali yt-dlp bilan yuklash
-async function downloadViaProxies(videoUrl, outDir) {
+async function downloadViaProxies(videoUrl, outDir, allowLong = false) {
   if (proxyPool.directBlocked === undefined) proxyPool.directBlocked = true;
   const directDir = path.join(outDir, 'direct');
   fs.mkdirSync(directDir, { recursive: true });
 
   if (!proxyPool.directBlocked) {
-    const res = await runYtDlpDownload(videoUrl, path.join(directDir, 'audio.%(ext)s'), null, 25000);
+    const directTimeout = allowLong ? 20 * 60 * 1000 : 25000;
+    const res = await runYtDlpDownload(videoUrl, path.join(directDir, 'audio.%(ext)s'), null, directTimeout);
     const f = res.ok ? findAudioFile(directDir) : null;
     if (f) return f;
     if (/not a bot|Sign in to confirm/i.test(res.err || '')) {
       proxyPool.directBlocked = true;
       console.log('YouTube to\'g\'ridan-to\'g\'ri bloklangan, proxy ishlatamiz');
     }
+    fs.rmSync(directDir, { recursive: true, force: true });
+  }
+
+  // Katta audio (uzun video musiqasi) uchun proxylarni birma-bir uzoq vaqt sinaymiz
+  if (allowLong) {
+    const longDeadline = Date.now() + 45 * 60 * 1000;
+    let tries = 0;
+    while (Date.now() < longDeadline && tries < 5) {
+      const proxies = await ensureFreshProxies(1, 6000);
+      if (!proxies.length) {
+        await new Promise((r) => setTimeout(r, 800));
+        continue;
+      }
+      const proxy = proxies[0];
+      const dir = path.join(outDir, `pl${Date.now()}_${tries}`);
+      fs.mkdirSync(dir, { recursive: true });
+      const timeout = Math.min(12 * 60 * 1000, Math.max(30000, longDeadline - Date.now()));
+      const res = await runYtDlpDownload(videoUrl, path.join(dir, 'audio.%(ext)s'), proxy, timeout);
+      const f = res.ok ? findAudioFile(dir) : null;
+      if (f) return f;
+      console.error('Audio proxy ishlamadi:', proxy, String(res.err || '').replace(/\s+/g, ' ').slice(-160));
+      markProxyFailed(proxy);
+      fs.rmSync(dir, { recursive: true, force: true });
+      tries++;
+    }
+    throw new Error('YouTube yuklab bo\'lmadi');
   }
 
   const deadline = Date.now() + 20000;
@@ -1947,7 +2239,7 @@ function saveToCache(item, src) {
 const audioInflight = new Map();
 
 // Audio faylni qaytaradi: keshda bo'lsa darhol, bo'lmasa yuklaydi (bir xil qo'shiq ikki marta yuklanmaydi)
-async function ensureAudio(item, exact = false) {
+async function ensureAudio(item, exact = false, allowLong = false) {
   const cached = cachePathFor(item);
   if (cached) return cached;
   const key = item.id && /^[A-Za-z0-9_-]{6,}$/.test(item.id) ? item.id : item.url;
@@ -1969,7 +2261,7 @@ async function ensureAudio(item, exact = false) {
             ...(exact ? [] : [downloadFromSoundCloud(item.title, path.join(outDir, 'sc'))]),
             (async () => {
               await new Promise((r) => setTimeout(r, exact ? 9000 : 15000));
-              return downloadViaProxies(item.url, path.join(outDir, 'px'));
+              return downloadViaProxies(item.url, path.join(outDir, 'px'), allowLong);
             })(),
           ]
         : exact
@@ -1985,8 +2277,18 @@ async function ensureAudio(item, exact = false) {
         throw new Error('yuklab bo\'lmadi');
       }
       const stat = fs.statSync(fullPath);
-      if (stat.size > 50 * 1024 * 1024) throw new Error('Musiqa hajmi 50 MB dan katta');
       console.log('Musiqa yuklandi:', item.id, path.basename(path.dirname(fullPath)));
+      if (stat.size > TG_UPLOAD_LIMIT) {
+        // Juda katta audio keshga saqlanmaydi: vaqtinchalik papkaga ko'chirib qaytaramiz
+        const bigDir = fs.mkdtempSync(path.join(os.tmpdir(), 'musbig-'));
+        const bigPath = path.join(bigDir, `audio${path.extname(fullPath) || '.m4a'}`);
+        try {
+          fs.renameSync(fullPath, bigPath);
+        } catch {
+          fs.copyFileSync(fullPath, bigPath);
+        }
+        return bigPath;
+      }
       saveToCache(item, fullPath);
       return cachePathFor(item) || fullPath;
     } finally {
@@ -3864,15 +4166,21 @@ bot.onText(/^\/start/, async (msg) => {
     return;
   }
   mode.set(chatId, 'main');
+  const uname = msg.from && msg.from.username ? `@${msg.from.username}` : '';
+  const userName = uname || (msg.from && msg.from.first_name) || 'do\'stim';
   await bot.sendMessage(
     chatId,
-    'Salom! Quyidagi tugmalardan birini tanlang:\n\n' +
-      `${BTN_TTS} — matnni ovozli xabarga aylantirish\n` +
-      `${BTN_PDF} — rasmlardagi bosma matnni PDF ga aylantirish\n` +
-      `${BTN_SETTINGS} — ovoz, tezlik, harakter va formatni sozlash\n` +
-      `${BTN_FEEDBACK} — taklif yoki murojaat yuborish` +
-      (isAdmin(chatId) ? `\n${BTN_ADMIN} — admin panel` : '') +
-      '\n\nShuningdek, tugma bosmasdan musiqa nomi yoki ijrochi nomini yozsangiz — men uni topib beraman.',
+    `Assalomu alaykum, ${userName}! 👋\n\n` +
+      `Mening qo'limdan keladigan ishlar:\n\n` +
+      `${BTN_TTS} — istalgan matnni ovozli xabar yoki MP3 ga aylantiraman. Ovoz, tezlik, harakter va formatni sozlash mumkin.\n` +
+      `${BTN_PDF} — rasmlardagi yozuvni o'qib, nomli PDF fayl yarataman (bir vaqtda 10 tagacha rasm).\n` +
+      `🎵 Musiqa qidirish — tugma bosmasdan qo'shiq yoki ijrochi nomini yozsangiz, qo'shiqni topib yuklab beraman.\n` +
+      `📸 Instagram — ochiq post yoki Reel havolasini yuborsangiz, video va rasmlarni yuklab beraman.\n` +
+      `▶️ YouTube — video yoki Shorts havolasi yuborilsa, muqovasi bilan chiqadi: xohlagan sifatda (144p–1080p) video yuklab beraman yoki videoning musiqasini ajratib beraman. 50 MB dan katta videolar ham qismlarga bo'lib yuboriladi.\n` +
+      `${BTN_SETTINGS} — ovoz, tezlik, harakter va format (MP3 yoki ovozli xabar).\n` +
+      `${BTN_FEEDBACK} — taklif yoki murojaatingizni to'g'ridan-to'g'ri adminlarga yuboraman.` +
+      (isAdmin(chatId) ? `\n${BTN_ADMIN} — foydalanuvchilar, statistika va xizmatlar statistikasi.` : '') +
+      `\n\nQuyidagi tugmalardan birini tanlang yoki kerakli narsani yozing.`,
     mainKeyboardFor(chatId)
   );
 });
