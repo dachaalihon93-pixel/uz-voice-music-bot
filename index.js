@@ -1720,6 +1720,11 @@ const BTN_ADMIN = '🛠 Admin';
 const BTN_USERS = '👥 Foydalanuvchilar';
 const BTN_STATS = '📊 Statistika';
 const BTN_USAGE = '📈 Xizmatlar statistikasi';
+// Admin panel tugmalari matni (eski klaviaturadan bosilganda ham musiqa qidiruviga ketmasligi uchun)
+const ADMIN_BUTTONS = [];
+function isAdminButtonText(t) {
+  return ADMIN_BUTTONS.includes(String(t || '').trim());
+}
 const BTN_PERMS = '🛡 Admin ruxsatlari';
 const BTN_MSG = '✉️ Xabar yozish';
 const BTN_BCAST = '📢 Barchaga e\'lon';
@@ -1876,6 +1881,7 @@ function addUsage(id, f, d) {
   id = Number(id);
   f = String(f || '').trim();
   if (!id || !f) return;
+  if (f === 'music_search' && isAdminButtonText(d)) return;
   if (!USAGE_FEATURES[f]) USAGE_FEATURES[f] = { label: f };
   const arr = usage.get(id) || [];
   arr.push({ t: Date.now(), f, d: cleanUsageDetail(d) });
@@ -1888,6 +1894,7 @@ function addUsage(id, f, d) {
 function mergeUsage(id, e) {
   id = Number(id);
   if (!id || !e || !e.f || !e.t) return;
+  if (e.f === 'music_search' && isAdminButtonText(e.d)) return;
   if (!USAGE_FEATURES[e.f]) USAGE_FEATURES[e.f] = { label: e.f };
   const arr = usage.get(id) || [];
   const key = `${e.t}|${e.f}|${cleanUsageDetail(e.d)}`;
@@ -2166,6 +2173,8 @@ function settingsKeyboardFor(chatId) {
   rows.push([{ text: BTN_BACK }]);
   return kb(rows);
 }
+
+ADMIN_BUTTONS.push(BTN_USERS, BTN_STATS, BTN_USAGE, BTN_PERMS, BTN_MSG, BTN_BCAST, BTN_MAND);
 
 function adminKeyboardFor(chatId) {
   const rows = [];
@@ -2842,13 +2851,19 @@ async function sendFeedbackToAdmins(msg, chatId, kind) {
 }
 
 async function handleAdminInput(msg, chatId, raw, text) {
-  const curMode = mode.get(chatId) || 'main';
+  let curMode = mode.get(chatId) || 'main';
   if (!['admin', 'admin_mand', 'admin_addch', 'admin_msg', 'admin_bcast'].includes(curMode)) {
     if (raw === BTN_ADMIN && isAdmin(chatId)) {
       await showAdminPanel(chatId);
       return true;
     }
-    return false;
+    // Admin eski klaviaturadan admin tugmasini bossa ham, u musiqa qidiruviga ketmasin
+    if (isAdmin(chatId) && isAdminButtonText(raw)) {
+      mode.set(chatId, 'admin');
+      curMode = 'admin';
+    } else {
+      return false;
+    }
   }
   if (!isAdmin(chatId)) {
     mode.set(chatId, 'main');
@@ -2861,7 +2876,7 @@ async function handleAdminInput(msg, chatId, raw, text) {
         await bot.sendMessage(chatId, 'Bosh menyu. Tugmalardan birini tanlang:', mainKeyboardFor(chatId));
         return true;
       }
-      if (raw === BTN_SETTINGS || raw === BTN_TTS || raw === BTN_FEEDBACK || raw === BTN_PDF || raw === BTN_USAGE) {
+      if (raw === BTN_SETTINGS || raw === BTN_TTS || raw === BTN_FEEDBACK || raw === BTN_PDF) {
         mode.set(chatId, 'main');
         return false;
       }
