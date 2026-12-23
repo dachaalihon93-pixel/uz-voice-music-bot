@@ -2889,6 +2889,25 @@ function scheduleSave() {
   }, 1000);
 }
 
+async function notifyAdminsNewUser(u) {
+  if (!u) return;
+  const who = u.username ? `@${u.username}` : u.first_name || 'Nomsiz';
+  const text =
+    `🆕 Yangi foydalanuvchi: ${who}\n` +
+    `🆔 ID: ${u.id}\n` +
+    `🕒 Vaqt: ${fmtUz(Date.now())}`;
+  const adminIds = new Set([SUPER_ADMIN, ...admins.keys()]);
+  for (const aid of adminIds) {
+    if (Number(aid) === Number(u.id)) continue;
+    try {
+      await bot.sendMessage(aid, text);
+    } catch (e) {
+      console.error('Yangi foydalanuvchi xabari xato:', aid, e.message);
+    }
+    await new Promise((r) => setTimeout(r, 40));
+  }
+}
+
 function registerUser(u) {
   if (!u || !u.id || u.is_bot) return;
   const id = Number(u.id);
@@ -2904,6 +2923,7 @@ function registerUser(u) {
     });
     addEvent({ t: now, id, type: 'in', reason: 'yangi' });
     scheduleSave();
+    notifyAdminsNewUser(users.get(id)).catch(() => {});
     return;
   }
   cur.lastSeen = now;
