@@ -107,14 +107,13 @@ const GENDERS = [
 ];
 
 // Har bir harakter uchun tabiiy ovoz yo'nalishi (Eleven v4 audio teglari),
-// o'ziga mos "hmm" tovushi, chuqur nafas belgisi va ovoz sozlamalari
+// chuqur nafas belgisi va ovoz sozlamalari
 const CHARACTERS = [
   {
     id: 'normal',
     label: 'Odatiy',
     tag: '',
     direction: '[calm, friendly, natural conversational voice, native Uzbek speaker]',
-    hmm: 'Hmm...',
     breath: '[inhales deeply]',
     stability: 0.5,
     similarity: 0.8,
@@ -125,7 +124,6 @@ const CHARACTERS = [
     label: 'Yumshoq',
     tag: '[soft voice]',
     direction: '[soft, gentle, soothing voice, calm and tender]',
-    hmm: '[softly] Hmm...',
     breath: '[inhales softly]',
     stability: 0.45,
     similarity: 0.8,
@@ -136,7 +134,6 @@ const CHARACTERS = [
     label: 'Judayam mehribon',
     tag: '[warm, loving voice]',
     direction: '[warm, loving, caring voice, smiling gently]',
-    hmm: '[warmly] Hmm...',
     breath: '[inhales deeply]',
     stability: 0.4,
     similarity: 0.8,
@@ -147,7 +144,6 @@ const CHARACTERS = [
     label: 'Xursand',
     tag: '[happy]',
     direction: '[cheerful, happy, smiling voice, upbeat and lively]',
-    hmm: '[cheerfully] Hmm...',
     breath: '[inhales deeply]',
     stability: 0.35,
     similarity: 0.8,
@@ -158,7 +154,6 @@ const CHARACTERS = [
     label: "Hafa bo'lgan",
     tag: '[sad]',
     direction: '[sad, melancholic, quiet voice, heavy and slow]',
-    hmm: '[sadly] Hmm...',
     breath: '[sighs]',
     stability: 0.4,
     similarity: 0.8,
@@ -169,7 +164,6 @@ const CHARACTERS = [
     label: 'Jahli chiqqan',
     tag: '[angry]',
     direction: '[angry, firm, irritated voice, stern and tense]',
-    hmm: '[annoyed] Hmm...',
     breath: '[exhales sharply]',
     stability: 0.35,
     similarity: 0.8,
@@ -365,11 +359,79 @@ function addBreaths(text, breath) {
   return sentences.join(' ');
 }
 
-// Har bir harakterga mos tabiiy matn tuzamiz: yo'nalish tegi + "hmm" + nafas
+// ---------- Ovoz kalitlari ----------
+// Matn ichiga /kalit yozilsa, u shu joyda audio tegga o'giriladi.
+// Kalitlar foydalanuvchiga bot ichida ko'rsatilmaydi, faqat ishlaydi.
+const TTS_TAGS = {
+  'kulgu': '[laughs]',
+  'qattiq_kulgu': '[laughs loudly]',
+  'hehe': '[chuckles]',
+  'tabassum': '[smiling]',
+  'yiglash': '[crying]',
+  "yig'i": '[sobbing]',
+  'xafa': '[sadly]',
+  'jahl': '[angry]',
+  'bahs': '[arguing]',
+  'hayrat': '[surprised]',
+  'qichqiriq': '[screams]',
+  'xursand': '[cheerfully]',
+  'afsus': '[regretful]',
+  'past_ovoz': '[quietly]',
+  'baland_ovoz': '[loudly]',
+  'shivirlash': '[whispers]',
+  'baqirish': '[shouts]',
+  'jiddiy': '[serious]',
+  'quvnoq': '[playful]',
+  "qo'rqinchli": '[scared]',
+  'romantik': '[romantic]',
+  'xotirjam': '[calm]',
+  'tez': '[speaking fast]',
+  'sekin': '[speaking slowly]',
+  'nafas_olish': '[inhales deeply]',
+  "yo'tal": '[coughs]',
+  'aksirish': '[sneezes]',
+  'uf_tortish': '[sighs]',
+  "xo'rsinish": '[snoring]',
+  'hayratlanish': '[amazed]',
+  'kulib_gapirish': '[laughing while speaking]',
+  "yig'lab_gapirish": '[crying while speaking]',
+  'sevgi': '[lovingly]',
+  "sog'inch": '[longing]',
+  'hasrat': '[yearning]',
+  'mehr': '[affectionately]',
+  "qo'rquv": '[fearful]',
+  'ishonch': '[confidently]',
+  'kinoya': '[sarcastic]',
+  'hazil': '[joking]',
+  'sirli': '[mysteriously]',
+};
+const TTS_TAG_KEYS = Object.keys(TTS_TAGS).sort((a, b) => b.length - a.length);
+const TTS_TAG_RE = new RegExp(
+  `/(?:${TTS_TAG_KEYS.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})(?![\\p{L}\\p{N}_'])`,
+  'giu'
+);
+
+function normalizeApostrophes(text) {
+  return String(text || '').replace(/[\u02BB\u02BC\u2018\u2019`\u00B4]/g, "'");
+}
+
+// Matndagi /kalit larni audio tegga o'giradi
+function replaceTtsKeys(text) {
+  const s = normalizeApostrophes(text);
+  return s.replace(TTS_TAG_RE, (m) => TTS_TAGS[m.slice(1).toLowerCase()] || ' ');
+}
+
+// Xabar boshida tanilgan /kalit bormi?
+function isTtsKeyMessage(text) {
+  const m = normalizeApostrophes(text).match(/^\/([^\s]+)(?:\s|$)/);
+  return !!m && Object.prototype.hasOwnProperty.call(TTS_TAGS, m[1].toLowerCase());
+}
+
+// Har bir harakterga mos tabiiy matn tuzamiz: yo'nalish tegi + nafas
 function buildSpokenText(text, charOpt, speedOpt) {
-  let t = applyPronunciationFixes(String(text || ''));
+  let t = applyPronunciationFixes(replaceTtsKeys(text));
   t = addBreaths(t, charOpt.breath || '[inhales deeply]');
-  const head = [charOpt.direction, charOpt.hmm || 'Hmm...'];
+  const head = [charOpt.direction];
   if (speedOpt && speedOpt.id !== 'normal' && charOpt.pace && charOpt.pace[speedOpt.id]) {
     head.push(charOpt.pace[speedOpt.id]);
   }
@@ -385,7 +447,7 @@ async function elevenTTS(text, userSettings) {
   // v4 da tezlik va uslub regulyatorlari yo'q: tezlikni audio teg orqali beramiz
   const spokenText = isV4
     ? buildSpokenText(text, charOpt, speedOpt)
-    : (charOpt.tag ? charOpt.tag + ' ' : '') + text;
+    : (charOpt.tag ? charOpt.tag + ' ' : '') + replaceTtsKeys(text);
 
   const url = `https://api.elevenlabs.io/v1/text-to-speech/${voiceId}?output_format=opus_48000_128`;
   const headers = {
@@ -424,7 +486,10 @@ async function elevenTTS(text, userSettings) {
 
 async function textToSpeech(text, chatId) {
   const userSettings = getSettings(chatId);
-  if (AZURE_KEY && AZURE_REGION) return azureTTS(text);
+  if (AZURE_KEY && AZURE_REGION) {
+    const plain = normalizeApostrophes(text).replace(TTS_TAG_RE, ' ').replace(/\s+/g, ' ').trim();
+    return azureTTS(plain || text);
+  }
   return elevenTTS(text, userSettings);
 }
 
@@ -4364,7 +4429,8 @@ bot.on('message', async (msg) => {
     return;
   }
   const raw = msg.text.trim();
-  if (raw.startsWith('/')) return;
+  const keyMsg = isTtsKeyMessage(raw);
+  if (raw.startsWith('/') && !keyMsg) return;
   const text = stripCheck(raw);
   if (!(await checkSubscribed(chatId))) {
     await sendSubscriptionPrompt(chatId);
@@ -4615,6 +4681,12 @@ bot.on('message', async (msg) => {
   // Sozlamalar menyusidagi matn
   if (curMode === 'menu' || curMode === 'settings') {
     await bot.sendMessage(chatId, 'Tugmalardan birini tanlang:', settingsKeyboardFor(chatId));
+    return;
+  }
+
+  // /kalit bilan boshlangan matn, lekin TTS rejimi yoqilmagan
+  if (keyMsg) {
+    await bot.sendMessage(chatId, `Ovoz uchun avval «${BTN_TTS}» tugmasini bosing.`);
     return;
   }
 
