@@ -79,6 +79,8 @@ const BTN_PDF_DONE = '✅ Tayyor';
 const BTN_PDF_CANCEL = '❌ Bekor qilish';
 const BTN_SETTINGS = '⚙️ Ovoz sozlamalari';
 const BTN_FEEDBACK = '📨 Takliflar va murojaatlar';
+const BTN_SHARE = '🔗 Botni ulashish';
+const BTN_ACCOUNT = '💰 Mening hisobim';
 const BTN_FB_SUGGEST = '💡 Taklif';
 const BTN_FB_REQUEST = '❗ Murojaat';
 const fbPending = new Map(); // chatId -> 'taklif' | 'murojaat'
@@ -195,7 +197,11 @@ function kb(rows) {
 }
 
 function mainKeyboardFor(chatId) {
-  const rows = [[{ text: BTN_TTS }], [{ text: BTN_PDF }], [{ text: BTN_SETTINGS }], [{ text: BTN_FEEDBACK }]];
+  const rows = [
+    [{ text: BTN_TTS }, { text: BTN_PDF }],
+    [{ text: BTN_SETTINGS }, { text: BTN_FEEDBACK }],
+    [{ text: BTN_SHARE }, { text: BTN_ACCOUNT }],
+  ];
   if (isAdmin(chatId)) rows.push([{ text: BTN_ADMIN }]);
   return kb(rows);
 }
@@ -2217,6 +2223,10 @@ const HISTORY_MAX = 200;
 const EVENTS_MAX = 3000;
 const TEXTS_PAGE = 8;
 
+// Referal tizimi: do'st -> { by: taklif qilgan id, t: qo'shilgan vaqt, ua: birinchi foydalanish vaqti }
+const REF_REWARD = 2000;
+const referrals = new Map();
+
 // Xizmatlar foydalanish jurnali: id -> [{ t, f (xizmat id), d (tafsilot: link, nom, matn) }]
 // Yangi xizmat qo'shilsa, uning kodi shu yerga yozilmasa ham jurnalga tushadi va statistikada ko'rinadi.
 const usage = new Map();
@@ -2349,6 +2359,7 @@ function addUsage(id, f, d) {
   arr.sort((a, b) => a.t - b.t);
   if (arr.length > USAGE_MAX) arr.splice(0, arr.length - USAGE_MAX);
   usage.set(id, arr);
+  activateReferral(id);
   scheduleSave();
 }
 
@@ -2390,6 +2401,7 @@ function applyData(d) {
   for (const [k, arr] of Object.entries(d.usage || {})) {
     for (const e of arr || []) mergeUsage(k, e);
   }
+  for (const [k, v] of Object.entries(d.referrals || {})) mergeReferral(k, v);
 }
 
 function applyLegacy() {
@@ -2430,6 +2442,7 @@ function dataObject() {
     events,
     texts: Object.fromEntries(history),
     usage: Object.fromEntries(usage),
+    referrals: Object.fromEntries(referrals),
   };
 }
 
@@ -2595,6 +2608,82 @@ function markLeft(id, reason) {
   leftUsers.add(id);
   addEvent({ t: Date.now(), id, type: 'out', reason: reason || '' });
   scheduleSave();
+}
+
+// ---------- Referal tizimi ----------
+function mergeReferral(k, v) {
+  const fid = Number(k);
+  if (!fid || !v || !v.by) return;
+  const by = Number(v.by);
+  if (!by || by === fid) return;
+  const cur = referrals.get(fid);
+  const t = Number(v.t) || Date.now();
+  const ua = v.ua ? Number(v.ua) : null;
+  if (!cur) {
+    referrals.set(fid, { by, t, ua });
+    return;
+  }
+  if (!cur.ua && ua) cur.ua = ua;
+  if (t < (cur.t || Infinity)) cur.t = t;
+}
+
+// Do'st referal havolasi orqali birinchi marta /start bosganda chaqiriladi.
+// Eski foydalanuvchilar va o'zini o'zi taklif qilish hisoblanmaydi.
+function recordReferral(friendId, referrerId) {
+  friendId = Number(friendId);
+  referrerId = Number(referrerId);
+  if (!friendId || !referrerId || friendId === referrerId) return false;
+  if (referrals.has(friendId)) return false;
+  if (!users.has(friendId) || !users.has(referrerId)) return false;
+  if (blockedUsers.has(friendId) || leftUsers.has(friendId)) return false;
+  const u = users.get(friendId);
+  if (Date.now() - (u.firstSeen || 0) > 10 * 60 * 1000) return false;
+  referrals.set(friendId, { by: referrerId, t: Date.now(), ua: null });
+  scheduleSave();
+  console.log('Referal yozildi:', friendId, '<-', referrerId);
+  return true;
+}
+
+// Do'st botning biror xizmatidan birinchi marta foydalanganda chaqiriladi.
+function activateReferral(id) {
+  id = Number(id);
+  const r = referrals.get(id);
+  if (!r || r.ua) return;
+  if (leftUsers.has(id) || blockedUsers.has(id)) return;
+  r.ua = Date.now();
+  scheduleSave();
+  console.log('Referal faollashdi:', id, '->', r.by);
+  const by = Number(r.by);
+  if (users.has(by) && !leftUsers.has(by) && !blockedUsers.has(by)) {
+    bot
+      .sendMessage(
+        by,
+        `🎉 Siz taklif qilgan do'st botdan foydalandi!\n\nHisobingizga ${fmtSom(REF_REWARD)} so'm qo'shildi. Hisobni «${BTN_ACCOUNT}» tugmasidan ko'ring.`
+      )
+      .catch(() => {});
+  }
+}
+
+// Botni tashlab ketgan (o'chirib tashlagan) do'stlar hisobga olinmaydi.
+function referralStats(uid) {
+  uid = Number(uid);
+  let active = 0;
+  let inactive = 0;
+  let gone = 0;
+  for (const [fid, r] of referrals) {
+    if (Number(r.by) !== uid || fid === uid) continue;
+    if (leftUsers.has(fid) || blockedUsers.has(fid)) {
+      gone++;
+      continue;
+    }
+    if (r.ua) active++;
+    else inactive++;
+  }
+  return { active, inactive, gone, total: active + inactive, balance: active * REF_REWARD };
+}
+
+function fmtSom(n) {
+  return String(Math.round(Number(n) || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
 }
 
 // Foydalanuvchi botni bloklaganini xato orqali aniqlaymiz (403 Forbidden)
@@ -3057,12 +3146,27 @@ async function sendAdminsPermList(chatId) {
 }
 
 let botIdCache = null;
+let botUsernameCache = null;
 async function getBotId() {
   if (!botIdCache) {
     const me = await bot.getMe();
     botIdCache = me.id;
+    botUsernameCache = me.username || botUsernameCache;
   }
   return botIdCache;
+}
+
+async function getBotUsername() {
+  if (!botUsernameCache) {
+    try {
+      const me = await bot.getMe();
+      botIdCache = me.id;
+      botUsernameCache = me.username || null;
+    } catch (e) {
+      return null;
+    }
+  }
+  return botUsernameCache;
 }
 
 function parseChannelInput(input) {
@@ -3262,6 +3366,43 @@ function feedbackKeyboard() {
   return kb([[{ text: BTN_FB_SUGGEST }], [{ text: BTN_FB_REQUEST }], [{ text: BTN_BACK }]]);
 }
 
+// ---------- Botni ulashish va hisob ----------
+async function showShareMenu(chatId) {
+  mode.set(chatId, 'main');
+  const username = await getBotUsername();
+  if (!username) {
+    await bot.sendMessage(chatId, '❌ Havolani tayyorlab bo\'lmadi. Birozdan keyin urinib ko\'ring.', mainKeyboardFor(chatId));
+    return;
+  }
+  const link = `https://t.me/${username}?start=ref_${chatId}`;
+  const shareText = 'Matnni ovozga aylantiradigan, rasmlardan PDF yasaydigan va musiqa, video yuklab beradigan bot. Sinab ko\'ring!';
+  const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent(shareText)}`;
+  const text =
+    `🔗 Botni ulashish\n\n` +
+    `Sizning shaxsiy referal havolangiz:\n${link}\n\n` +
+    `Bu havolani do'stlaringizga yuboring:\n` +
+    `• do'st havola orqali kiradi va /start bosadi — u sizning taklifingiz bilan qo'shiladi;\n` +
+    `• do'st botning biror xizmatidan bir marta foydalansa — hisobingizga ${fmtSom(REF_REWARD)} so'm qo'shiladi.\n\n` +
+    `Faqat start bosib, keyin botni o'chirib tashlaganlar hisoblanmaydi.`;
+  await bot.sendMessage(chatId, text, {
+    reply_markup: { inline_keyboard: [[{ text: '📤 Do\'stlarga yuborish', url: shareUrl }], [{ text: '💰 Mening hisobim', callback_data: 'acco' }]] },
+  });
+}
+
+async function showAccount(chatId) {
+  mode.set(chatId, 'main');
+  const st = referralStats(chatId);
+  const text =
+    `💰 Mening hisobim\n\n` +
+    `👥 Taklif qilgan do'stlarim: ${st.total} ta\n` +
+    `✅ Faol do'stlar: ${st.active} ta\n` +
+    `⏳ Faol bo'lmagan do'stlar: ${st.inactive} ta\n` +
+    (st.gone ? `🚫 Botni o'chirib tashlaganlar: ${st.gone} ta (hisoblanmaydi)\n` : '') +
+    `\n💵 Hisobim: ${fmtSom(st.balance)} so'm\n` +
+    `Har bir faol do'st uchun ${fmtSom(REF_REWARD)} so'm beriladi.`;
+  await bot.sendMessage(chatId, text, mainKeyboardFor(chatId));
+}
+
 async function showFeedbackMenu(chatId) {
   mode.set(chatId, 'fb');
   fbPending.delete(chatId);
@@ -3337,7 +3478,7 @@ async function handleAdminInput(msg, chatId, raw, text) {
         await bot.sendMessage(chatId, 'Bosh menyu. Tugmalardan birini tanlang:', mainKeyboardFor(chatId));
         return true;
       }
-      if (raw === BTN_SETTINGS || raw === BTN_TTS || raw === BTN_FEEDBACK || raw === BTN_PDF) {
+      if (raw === BTN_SETTINGS || raw === BTN_TTS || raw === BTN_FEEDBACK || raw === BTN_PDF || raw === BTN_SHARE || raw === BTN_ACCOUNT) {
         mode.set(chatId, 'main');
         return false;
       }
@@ -3959,6 +4100,9 @@ bot.onText(/^\/start/, async (msg) => {
     await bot.sendMessage(chatId, '🚫 Siz botdan bloklangansiz. Undan foydalana olmaysiz.').catch(() => {});
     return;
   }
+  // Referal havolasi orqali kelgan yangi do'st: /start ref_<taklifQilganId>
+  const startRef = /^\/start(?:@\w+)?\s+ref_(\d+)\b/.exec(String(msg.text || '').trim());
+  if (startRef) recordReferral(chatId, Number(startRef[1]));
   if (!(await checkSubscribed(chatId))) {
     await sendSubscriptionPrompt(chatId);
     return;
@@ -3998,6 +4142,15 @@ bot.on('message', async (msg) => {
   const text = stripCheck(raw);
   if (!(await checkSubscribed(chatId))) {
     await sendSubscriptionPrompt(chatId);
+    return;
+  }
+  // --- Botni ulashish va hisob (har qanday holatda ishlaydi) ---
+  if (raw === BTN_SHARE) {
+    await showShareMenu(chatId);
+    return;
+  }
+  if (raw === BTN_ACCOUNT) {
+    await showAccount(chatId);
     return;
   }
   if (await handleAdminInput(msg, chatId, raw, text)) return;
@@ -4253,6 +4406,11 @@ async function handleCallback(q) {
 
   if (type === 'subchk') {
     await handleSubCheck(chatId, msg, answer);
+    return;
+  }
+  if (type === 'acco') {
+    await answer();
+    await showAccount(chatId);
     return;
   }
   if (isBlocked(chatId)) {
