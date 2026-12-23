@@ -89,7 +89,6 @@ const BTN_FB_REQUEST = '❗ Murojaat';
 const fbPending = new Map(); // chatId -> 'taklif' | 'murojaat'
 
 const BTN_SPEED = '🎚 Ovoz tezligi';
-const BTN_GENDER = '🚻 Jinsi';
 const BTN_CHARACTER = '🎭 Harakter';
 const BTN_MY_VOICE = '🎙 Mening ovozim';
 const BTN_MY_VOICES = '🗣 Mening ovozlarim';
@@ -128,6 +127,11 @@ const GENDERS = [
   { id: 'male', label: '👦 O\'g\'il bola', voiceId: 'JBFqnCBsd6RMkjVDRZzb' },
   { id: 'female', label: '👧 Qiz bola', voiceId: 'EXAVITQu4vr4xnSDxMaL' },
 ];
+
+// «Mening ovozlarim» dagi tayyor bot ovozlari
+function builtinVoiceLabel(g) {
+  return g.id === 'male' ? "👦 Bot o'g'il bola" : '👧 Bot qiz bola';
+}
 
 // Har bir harakter uchun tabiiy ovoz yo'nalishi (Eleven v4 audio teglari),
 // chuqur nafas belgisi va ovoz sozlamalari
@@ -219,19 +223,12 @@ function kb(rows) {
 function mainKeyboardFor(chatId) {
   const rows = [
     [{ text: BTN_TTS }, { text: BTN_PDF }],
-    [{ text: BTN_MY_VOICE }, { text: BTN_MY_VOICES }],
     [{ text: BTN_SETTINGS }, { text: BTN_FEEDBACK }],
     [{ text: BTN_SHARE }, { text: BTN_ACCOUNT }],
   ];
   if (isAdmin(chatId)) rows.push([{ text: BTN_ADMIN }]);
   return kb(rows);
 }
-
-const settingsKeyboard = kb([
-  [{ text: BTN_SPEED }, { text: BTN_GENDER }],
-  [{ text: BTN_CHARACTER }],
-  [{ text: BTN_BACK }],
-]);
 
 function mark(label, selected) {
   return (selected ? CHECK : '') + label;
@@ -488,7 +485,7 @@ async function elevenTTS(text, userSettings, chatId) {
     Accept: 'audio/ogg',
   };
 
-  console.log('TTS:', voiceId, MODEL_ID, clone ? 'klon' : gender.id, charOpt.id, speedOpt.id, 'belgi:', spokenText.length);
+  console.log('TTS:', voiceId, MODEL_ID, clone ? (clone.builtin ? clone.gender : 'klon') : gender.id, charOpt.id, speedOpt.id, 'belgi:', spokenText.length);
 
   const payload = { text: spokenText, model_id: MODEL_ID };
   payload.voice_settings = isV4
@@ -539,6 +536,8 @@ function userVoices(chatId) {
 function selectedClone(chatId) {
   const id = cloneSel.get(chatId);
   if (!id) return null;
+  const g = GENDERS.find((x) => x.id === id);
+  if (g) return { id: g.voiceId, name: builtinVoiceLabel(g), builtin: true, gender: g.id };
   return userVoices(chatId).find((v) => v.id === id) || null;
 }
 
@@ -609,8 +608,10 @@ function cloneNameKeyboard() {
 
 function voicesKeyboard(chatId) {
   const list = userVoices(chatId);
-  const sel = cloneSel.get(chatId);
-  const rows = list.map((v) => [{ text: mark(v.name, v.id === sel) }, { text: `🗑 ${v.name}` }]);
+  const sel = cloneSel.get(chatId) || getSettings(chatId).gender;
+  const rows = GENDERS.map((g) => [{ text: mark(builtinVoiceLabel(g), sel === g.id) }]);
+  for (const v of list) rows.push([{ text: mark(v.name, v.id === sel) }, { text: `🗑 ${v.name}` }]);
+  rows.push([{ text: BTN_MY_VOICE }]);
   rows.push([{ text: BTN_BACK }]);
   return kb(rows);
 }
@@ -625,7 +626,7 @@ async function startCloneFlow(chatId) {
     mode.set(chatId, 'main');
     await bot.sendMessage(
       chatId,
-      `Sizda ${CLONE_MAX} ta ovoz bor. Yangi ovoz qo'shish uchun «${BTN_MY_VOICES}» bo'limidan keraksizini o'chiring.`,
+      `Sizda ${CLONE_MAX} ta ovoz bor. Yangi ovoz qo'shish uchun «${BTN_SETTINGS}» → «${BTN_MY_VOICES}» bo'limidan keraksizini o'chiring.`,
       mainKeyboardFor(chatId)
     );
     return;
@@ -651,21 +652,14 @@ async function startCloneFlow(chatId) {
 }
 
 async function showVoicesMenu(chatId) {
-  const list = userVoices(chatId);
-  if (!list.length) {
-    mode.set(chatId, 'clone_empty');
-    await bot.sendMessage(
-      chatId,
-      `Hozircha klonlangan ovozlaringiz yo'q.\n\n«${BTN_MY_VOICE}» tugmasi orqali ovoz qo'shing.`,
-      kb([[{ text: BTN_MY_VOICE }], [{ text: BTN_BACK }]])
-    );
-    return;
-  }
   mode.set(chatId, 'clone_select');
   ttsAt.delete(chatId);
   await bot.sendMessage(
     chatId,
-    `🗣 Mening ovozlarim\n\nMatnni qaysi ovozda o'qishni tanlang. O'chirish uchun 🗑 tugmasini bosing.`,
+    `🗣 Mening ovozlarim\n\nMatnni qaysi ovozda o'qishni tanlang:\n` +
+      `👦 Bot o'g'il bola va 👧 Bot qiz bola — tayyor ovozlar.\n` +
+      `Pastda sizning klonlangan ovozlaringiz turadi.\n\n` +
+      `Yangi ovoz qo'shish uchun «${BTN_MY_VOICE}» tugmasini bosing. O'chirish uchun 🗑 tugmasini bosing.`,
     voicesKeyboard(chatId)
   );
 }
@@ -724,7 +718,7 @@ async function handleCloneMedia(msg, chatId) {
 // ---------- Bo'limlarni ko'rsatish ----------
 function showSettingsMenu(chatId) {
   mode.set(chatId, 'menu');
-  return bot.sendMessage(chatId, 'Ovozni sozlang.', settingsKeyboardFor(chatId));
+  return bot.sendMessage(chatId, '⚙️ Ovoz sozlamalari\n\nKerakli bo\'limni tanlang:', settingsKeyboardFor(chatId));
 }
 
 function speedMenu(chatId) {
@@ -735,11 +729,6 @@ function speedMenu(chatId) {
 function characterMenu(chatId) {
   const s = getSettings(chatId);
   return bot.sendMessage(chatId, 'Harakterni tanlang:', optionsKeyboard(CHARACTERS, s.character));
-}
-
-function genderMenu(chatId) {
-  const s = getSettings(chatId);
-  return bot.sendMessage(chatId, 'Jinsni tanlang:', optionsKeyboard(GENDERS, s.gender));
 }
 
 // ---------- Instagram video yuklash ----------
@@ -3081,11 +3070,10 @@ const isExempt = (id) => isSuper(id) || admins.has(Number(id)) || exemptUsers.ha
 
 function settingsKeyboardFor(chatId) {
   const rows = [
-    [{ text: BTN_SPEED }, { text: BTN_GENDER }],
-    [{ text: BTN_CHARACTER }],
+    [{ text: BTN_SPEED }, { text: BTN_CHARACTER }],
     [{ text: BTN_MY_VOICE }, { text: BTN_MY_VOICES }],
+    [{ text: BTN_BACK }],
   ];
-  rows.push([{ text: BTN_BACK }]);
   return kb(rows);
 }
 
@@ -4667,15 +4655,23 @@ bot.onText(/^\/start/, async (msg) => {
     chatId,
     `Assalomu alaykum, ${userName}! 👋\n\n` +
       `Mening qo'limdan keladigan ishlar:\n\n` +
-      `${BTN_TTS} — istalgan matnni ovozga aylantiraman. Jins, tezlik va harakterni sozlash mumkin.\n` +
-      `${BTN_MY_VOICE} — ovozingizni klonlab, matnni o'z ovozingizda o'qitish.\n` +
+      `${BTN_TTS} — istalgan matnni ovozga aylantiraman. Tezlik va harakterni sozlash mumkin.\n` +
       `${BTN_PDF} — rasmlardagi yozuvni o'qib, nomli PDF fayl yarataman (bir vaqtda 10 tagacha rasm).\n` +
       `🎵 Musiqa qidirish — tugma bosmasdan qo'shiq yoki ijrochi nomini yozsangiz, qo'shiqni topib yuklab beraman.\n` +
       `📸 Instagram — ochiq post yoki Reel havolasini yuborsangiz, video va rasmlarni yuklab beraman.\n` +
       `▶️ YouTube — video yoki Shorts havolasi yuborilsa, muqovasi bilan chiqadi: xohlagan sifatda (144p–1080p) video yuklab beraman yoki videoning musiqasini ajratib beraman. 50 MB dan katta videolar ham qismlarga bo'lib yuboriladi.\n` +
-      `${BTN_SETTINGS} — ovoz jinsi, tezligi va harakterini sozlash.\n` +
-      `${BTN_FEEDBACK} — taklif yoki murojaatingizni to'g'ridan-to'g'ri adminlarga yuboraman.` +
-      `\n\nQuyidagi tugmalardan birini tanlang yoki kerakli narsani yozing.`,
+      `${BTN_SETTINGS} — ovoz tezligi, harakteri, tayyor ovozlar va ovoz klonlash.\n` +
+      `${BTN_FEEDBACK} — taklif yoki murojaatingizni to'g'ridan-to'g'ri adminlarga yuboraman.\n\n` +
+      `🎙 Ovoz klonlash — endi botda mavjud! 🎉\n` +
+      `«${BTN_SETTINGS}» → «${BTN_MY_VOICE}» tugmasini bosing.\n` +
+      `Bot bergan matnni ovozli xabar qilib o'qing. 🎤\n` +
+      `Ovozga nom bering — ovozingiz klonlanadi va saqlanadi. 💾\n` +
+      `«${BTN_SETTINGS}» → «${BTN_MY_VOICES}» bo'limida:\n` +
+      `👦 Bot o'g'il bola — tayyor erkak ovozi\n` +
+      `👧 Bot qiz bola — tayyor ayol ovozi\n` +
+      `🗣 Klonlangan ovozlaringiz — har biri pastda turadi va o'chmaguncha qoladi.\n` +
+      `Ovozni tanlab, «${BTN_TTS}» orqali matnni o'z ovozingizda o'qiting. 🎧\n\n` +
+      `Quyidagi tugmalardan birini tanlang yoki kerakli narsani yozing.`,
     mainKeyboardFor(chatId)
   );
 });
@@ -4809,8 +4805,7 @@ bot.on('message', async (msg) => {
   // --- Ovoz klonlash bosqichlari ---
   if (curMode === 'clone_sample') {
     if (raw === BTN_BACK || raw === BTN_PDF_CANCEL) {
-      mode.set(chatId, 'main');
-      await bot.sendMessage(chatId, 'Bosh menyu. Tugmalardan birini tanlang:', mainKeyboardFor(chatId));
+      await showSettingsMenu(chatId);
       return;
     }
     if (raw === BTN_MY_VOICES) {
@@ -4829,8 +4824,8 @@ bot.on('message', async (msg) => {
     if (raw === BTN_PDF_CANCEL || raw === BTN_BACK) {
       pendingClone.delete(chatId);
       if (p) elevenDeleteVoice(p.voiceId).catch(() => {});
-      mode.set(chatId, 'main');
-      await bot.sendMessage(chatId, 'Ovoz klonlash bekor qilindi.', mainKeyboardFor(chatId));
+      mode.set(chatId, 'menu');
+      await bot.sendMessage(chatId, 'Ovoz klonlash bekor qilindi.\n\n⚙️ Ovoz sozlamalari', settingsKeyboardFor(chatId));
       return;
     }
     if (!p) {
@@ -4858,15 +4853,14 @@ bot.on('message', async (msg) => {
       chatId,
       `✅ «${name}» ovozi saqlandi va tanlandi.\n\n` +
         `Endi «${BTN_TTS}» tugmasini bosib matn yozsangiz, u shu ovozda o'qiladi.\n` +
-        `Boshqa ovozni tanlash uchun «${BTN_MY_VOICES}» tugmasini bosing.`,
+        `Boshqa ovozni tanlash uchun «${BTN_SETTINGS}» → «${BTN_MY_VOICES}» bo'limiga o'ting.`,
       mainKeyboardFor(chatId)
     );
     return;
   }
   if (curMode === 'clone_select') {
     if (raw === BTN_BACK) {
-      mode.set(chatId, 'main');
-      await bot.sendMessage(chatId, 'Bosh menyu. Tugmalardan birini tanlang:', mainKeyboardFor(chatId));
+      await showSettingsMenu(chatId);
       return;
     }
     if (raw === BTN_MY_VOICE) {
@@ -4889,6 +4883,21 @@ bot.on('message', async (msg) => {
       return;
     }
     const name = stripCheck(raw);
+    const g = GENDERS.find((x) => builtinVoiceLabel(x) === name);
+    if (g) {
+      const s = getSettings(chatId);
+      s.gender = g.id;
+      saveSettings();
+      cloneSel.set(chatId, g.id);
+      saveData();
+      mode.set(chatId, 'main');
+      await bot.sendMessage(
+        chatId,
+        `✅ Tanlangan ovoz: «${builtinVoiceLabel(g)}».\n\nEndi «${BTN_TTS}» tugmasini bosib matn yozsangiz, shu ovozda o'qiladi.`,
+        mainKeyboardFor(chatId)
+      );
+      return;
+    }
     const v = list.find((x) => x.name === name);
     if (v) {
       cloneSel.set(chatId, v.id);
@@ -4903,17 +4912,6 @@ bot.on('message', async (msg) => {
     }
     await bot.sendMessage(chatId, 'Ro\'yxatdan ovozni tanlang yoki 🗑 tugmasi bilan o\'chiring.', voicesKeyboard(chatId));
     return;
-  }
-  if (curMode === 'clone_empty') {
-    if (raw === BTN_BACK) {
-      mode.set(chatId, 'main');
-      await bot.sendMessage(chatId, 'Bosh menyu. Tugmalardan birini tanlang:', mainKeyboardFor(chatId));
-      return;
-    }
-    if (raw === BTN_MY_VOICE) {
-      await startCloneFlow(chatId);
-      return;
-    }
   }
 
   // --- Instagram linki ---
@@ -4960,12 +4958,6 @@ bot.on('message', async (msg) => {
     return;
   }
 
-  if (raw === BTN_GENDER) {
-    mode.set(chatId, 'gender');
-    await genderMenu(chatId);
-    return;
-  }
-
   if (raw === BTN_CHARACTER) {
     mode.set(chatId, 'character');
     await characterMenu(chatId);
@@ -4973,7 +4965,7 @@ bot.on('message', async (msg) => {
   }
 
   if (raw === BTN_BACK) {
-    if (curMode === 'speed' || curMode === 'gender' || curMode === 'character') {
+    if (curMode === 'speed' || curMode === 'character') {
       await showSettingsMenu(chatId);
     } else {
       mode.set(chatId, 'main');
@@ -4992,19 +4984,6 @@ bot.on('message', async (msg) => {
       saveSettings();
       await bot.sendMessage(chatId, `${CHECK}Tezlik: ${opt.label}`);
       await speedMenu(chatId);
-      return;
-    }
-  }
-
-  // --- Jins tanlash ---
-  if (curMode === 'gender') {
-    const opt = GENDERS.find((g) => g.label === text);
-    if (opt) {
-      const s = getSettings(chatId);
-      s.gender = opt.id;
-      saveSettings();
-      await bot.sendMessage(chatId, `${CHECK}Jins: ${opt.label}`);
-      await genderMenu(chatId);
       return;
     }
   }
