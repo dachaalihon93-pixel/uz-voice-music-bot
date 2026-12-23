@@ -2943,12 +2943,33 @@ function registerUser(u) {
   if (changed) scheduleSave();
 }
 
+async function notifyAdminsUserLeft(u, reason) {
+  if (!u) return;
+  const who = u.username ? `@${u.username}` : u.first_name || 'Nomsiz';
+  const title = reason === 'blocked' ? '🚫 Foydalanuvchi botni blokladi' : '🚪 Foydalanuvchi botni tark etdi';
+  const text =
+    `${title}: ${who}\n` +
+    `🆔 ID: ${u.id}\n` +
+    `🕒 Vaqt: ${fmtUz(Date.now())}`;
+  const adminIds = new Set([SUPER_ADMIN, ...admins.keys()]);
+  for (const aid of adminIds) {
+    if (Number(aid) === Number(u.id)) continue;
+    try {
+      await bot.sendMessage(aid, text);
+    } catch (e) {
+      console.error('Tark etdi xabari xato:', aid, e.message);
+    }
+    await new Promise((r) => setTimeout(r, 40));
+  }
+}
+
 function markLeft(id, reason) {
   id = Number(id);
   if (!users.has(id) || leftUsers.has(id)) return;
   leftUsers.add(id);
   addEvent({ t: Date.now(), id, type: 'out', reason: reason || '' });
   scheduleSave();
+  if (!blockedUsers.has(id)) notifyAdminsUserLeft(users.get(id), reason).catch(() => {});
 }
 
 // ---------- Referal tizimi ----------
@@ -3073,6 +3094,24 @@ bot._request = async (path, options = {}) => {
     throw e;
   }
 };
+
+// Foydalanuvchi botni bloklaganini yoki tark etganini my_chat_member orqali aniqlaymiz
+bot.on('my_chat_member', async (upd) => {
+  try {
+    const chat = upd && upd.chat;
+    const st = upd && upd.new_chat_member && upd.new_chat_member.status;
+    if (!chat || chat.type !== 'private') return;
+    const id = Number(chat.id);
+    if (st === 'kicked' || st === 'left') {
+      markLeft(id, 'blocked');
+    } else if (st === 'member' && leftUsers.has(id)) {
+      leftUsers.delete(id);
+      scheduleSave();
+    }
+  } catch (e) {
+    console.error('my_chat_member xato:', e.message);
+  }
+});
 
 function userLabel(u) {
   return (u.first_name || 'Nomsiz') + (u.username ? ` (@${u.username})` : '');
@@ -5195,7 +5234,7 @@ function fetchUpdates(timeoutSec, abortMs) {
       offset: updateOffset,
       timeout: timeoutSec,
       limit: 100,
-      allowed_updates: ['message', 'callback_query'],
+      allowed_updates: ['message', 'callback_query', 'my_chat_member'],
     });
     const req = https.request(
       {
