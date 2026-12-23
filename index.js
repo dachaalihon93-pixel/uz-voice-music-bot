@@ -94,6 +94,11 @@ const BTN_MY_VOICE = '🎙 Mening ovozim';
 const BTN_MY_VOICES = '🗣 Mening ovozlarim';
 const BTN_BACK = '⬅️ Ortga';
 
+// TTS belgi limiti va sotib olinadigan paket
+const TTS_FREE_CHARS = 700;
+const TTS_PACK_CHARS = 1000;
+const TTS_PACK_PRICE = 12000;
+
 const CHECK = '✅ ';
 
 // Har bir natija ostidagi bot havolasi
@@ -260,6 +265,11 @@ const cloneSel = new Map();
 // Nom berilishi kutilayotgan klon: chatId -> { voiceId, t }
 const pendingClone = new Map();
 const CLONE_MAX = 3;
+
+// Sotib olingan qo'shimcha belgilar: chatId -> qolgan belgi
+const ttsExtraChars = new Map();
+// Limit sotib olish so'rovlari: { t, uid, chars, price, status: 'pending'|'approved'|'rejected' }
+const ttsPurchases = [];
 
 // Rasmdan PDF ga: chatId -> { images: [{ fileId, kind }], createdAt }
 const pdfSessions = new Map();
@@ -2720,6 +2730,25 @@ function applyData(d) {
     const id = Number(k);
     if (id && v) cloneSel.set(id, String(v));
   }
+  for (const [k, v] of Object.entries(d.ttsExtra || {})) {
+    const id = Number(k);
+    const n = Number(v);
+    if (id && Number.isFinite(n) && n > 0) ttsExtraChars.set(id, Math.min(10000000, Math.floor(n)));
+  }
+  for (const p of d.ttsPurchases || []) {
+    if (!p || !p.uid || !p.t) continue;
+    const t = Number(p.t);
+    const uid = Number(p.uid);
+    if (ttsPurchases.some((x) => x.t === t && Number(x.uid) === uid)) continue;
+    ttsPurchases.push({
+      t,
+      uid,
+      chars: Number(p.chars) || TTS_PACK_CHARS,
+      price: Number(p.price) || TTS_PACK_PRICE,
+      status: p.status || 'pending',
+    });
+  }
+  if (ttsPurchases.length > 5000) ttsPurchases.splice(0, ttsPurchases.length - 5000);
 }
 
 function applyLegacy() {
@@ -2764,6 +2793,8 @@ function dataObject() {
     withdrawals,
     voices: Object.fromEntries(clonedVoices),
     cloneSel: Object.fromEntries(cloneSel),
+    ttsExtra: Object.fromEntries(ttsExtraChars),
+    ttsPurchases,
   };
 }
 
@@ -4201,12 +4232,41 @@ async function handleAdminCallback(chatId, data, msg, answer) {
       })
       .catch(() => {});
   };
-  const adminTypes = ['aul', 'aus', 'aums', 'aum', 'aub', 'aua', 'aue', 'aur', 'aurx', 'apv', 'aup', 'ast', 'astb', 'astu', 'asv', 'afsp', 'afsu', 'afsd', 'mcok', 'mcno', 'mcd', 'mcy', 'mcdelno', 'anoop'];
+  const adminTypes = ['aul', 'aus', 'aums', 'aum', 'aub', 'aua', 'aue', 'aur', 'aurx', 'apv', 'aup', 'ast', 'astb', 'astu', 'asv', 'afsp', 'afsu', 'afsd', 'mcok', 'mcno', 'mcd', 'mcy', 'mcdelno', 'anoop', 'ttpok', 'ttprej'];
   if (!adminTypes.includes(type)) return false;
   if (type === 'anoop') { await answer(); return true; }
   const needPerm = (perm) => !hasPerm(chatId, perm);
 
   try {
+    if (type === 'ttpok' || type === 'ttprej') {
+      if (!isAdmin(chatId)) { await answer({ text: NO_PERM_TEXT }); return true; }
+      const pt = Number(parts[1]);
+      const p = ttsPurchases.find((x) => Number(x.t) === pt);
+      if (!p) { await answer({ text: 'So\'rov topilmadi.' }); return true; }
+      if (p.status !== 'pending') { await answer({ text: 'Bu so\'rov allaqachon ko\'rib chiqilgan.' }); return true; }
+      await answer();
+      if (type === 'ttpok') {
+        p.status = 'approved';
+        const uid = Number(p.uid);
+        ttsExtraChars.set(uid, (ttsExtraChars.get(uid) || 0) + p.chars);
+        scheduleSave();
+        await edit(`✅ Tasdiqlandi.\n\n👤 Foydalanuvchi ID: ${p.uid}\n📦 +${p.chars} belgi qo'shildi.`);
+        await bot
+          .sendMessage(
+            p.uid,
+            `✅ Limit oshirildi!\n\n📦 +${p.chars} belgi qo'shildi.\nEndi bir martada ${ttsLimitFor(p.uid)} belgigacha matn yuborishingiz mumkin.`
+          )
+          .catch(() => {});
+      } else {
+        p.status = 'rejected';
+        scheduleSave();
+        await edit(`❌ Rad etildi.\n\n👤 Foydalanuvchi ID: ${p.uid}`);
+        await bot
+          .sendMessage(p.uid, `❌ Limit sotib olish so'rovingiz rad etildi.\n\nSavol bo'lsa, adminlarga murojaat qiling.`)
+          .catch(() => {});
+      }
+      return true;
+    }
     if (type === 'aul') {
       const prefix = parts[1] === 'aums' ? 'aums' : 'aus';
       const perm = prefix === 'aums' ? 'message' : 'users';
@@ -4532,6 +4592,178 @@ async function startPdfFlow(chatId) {
   );
 }
 
+// ---------- TTS: belgi limiti, rasm va sotib olish ----------
+function ttsCharCount(text) {
+  return String(text || '').replace(/\s+/g, ' ').trim().length;
+}
+
+function ttsLimitFor(chatId) {
+  return TTS_FREE_CHARS + (ttsExtraChars.get(Number(chatId)) || 0);
+}
+
+function ttsLimitCheck(chatId, text) {
+  const len = ttsCharCount(text);
+  const extra = ttsExtraChars.get(Number(chatId)) || 0;
+  return { ok: len <= TTS_FREE_CHARS + extra, len, extra, over: Math.max(0, len - TTS_FREE_CHARS) };
+}
+
+function chargeTtsExtra(chatId, over) {
+  if (over <= 0) return;
+  const left = Math.max(0, (ttsExtraChars.get(Number(chatId)) || 0) - over);
+  if (left > 0) ttsExtraChars.set(Number(chatId), left);
+  else ttsExtraChars.delete(Number(chatId));
+  scheduleSave();
+}
+
+async function sendTtsLimitNotice(chatId, len) {
+  const extra = ttsExtraChars.get(Number(chatId)) || 0;
+  const text =
+    `⚠️ Matn hajmi ${len} belgi. Bepul limit — ${TTS_FREE_CHARS} belgi.\n` +
+    (extra > 0 ? `Sizda sotib olingan ${extra} belgi qolgan.\n` : '') +
+    `\nLimitni oshirish uchun paket sotib oling:\n` +
+    `📦 ${TTS_PACK_CHARS} belgi — ${fmtSom(TTS_PACK_PRICE)} so'm\n\n` +
+    `Sotib olish uchun quyidagi «🛒 Sotib olish» tugmasini bosing.`;
+  await bot.sendMessage(chatId, text, {
+    reply_markup: { inline_keyboard: [[{ text: '🛒 Sotib olish', callback_data: 'ttsbuy:0' }]] },
+  });
+}
+
+async function submitTtsPurchase(chatId) {
+  const uid = Number(chatId);
+  const w = { t: Date.now(), uid, chars: TTS_PACK_CHARS, price: TTS_PACK_PRICE, status: 'pending' };
+  if (!ttsPurchases.some((x) => x.t === w.t && Number(x.uid) === uid)) ttsPurchases.push(w);
+  if (ttsPurchases.length > 5000) ttsPurchases.splice(0, ttsPurchases.length - 5000);
+  scheduleSave();
+  const u = users.get(uid);
+  const header =
+    `🛒 Yangi limit sotib olish so'rovi\n\n` +
+    `👤 Kimdan: ${u ? userLabel(u) : 'Nomsiz'}\n` +
+    `🆔 ID: ${chatId}\n` +
+    `📦 Paket: ${TTS_PACK_CHARS} belgi\n` +
+    `💵 Narx: ${fmtSom(TTS_PACK_PRICE)} so'm\n` +
+    `🕒 Vaqt: ${fmtUz(w.t)}`;
+  const adminIds = new Set([SUPER_ADMIN, ...admins.keys()]);
+  for (const aid of adminIds) {
+    try {
+      await bot.sendMessage(aid, header, {
+        reply_markup: {
+          inline_keyboard: [[
+            { text: '✅ Tasdiqlash', callback_data: `ttpok:${w.t}` },
+            { text: '❌ Rad etish', callback_data: `ttprej:${w.t}` },
+          ]],
+        },
+      });
+    } catch (e) {
+      console.error('Limit so\'rovi yuborish xato:', aid, e.message);
+    }
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  await bot
+    .sendMessage(
+      chatId,
+      `✅ So'rovingiz adminlarga yuborildi.\n\n` +
+        `📦 Paket: ${TTS_PACK_CHARS} belgi\n` +
+        `💵 Narx: ${fmtSom(TTS_PACK_PRICE)} so'm\n\n` +
+        `Admin to'lovni tekshirib, limitni ochib beradi.`,
+      mainKeyboardFor(chatId)
+    )
+    .catch(() => {});
+}
+
+async function generateAndSendTts(chatId, raw, over) {
+  const wait = await bot.sendMessage(chatId, '⏳ Ovoz tayyorlanmoqda...');
+  try {
+    const audio = await textToSpeech(raw, chatId);
+    const stNow = getSettings(chatId);
+    addHistory(chatId, {
+      t: Date.now(),
+      text: raw,
+      s: { speed: stNow.speed, gender: stNow.gender, character: stNow.character },
+    });
+    addUsage(chatId, 'tts', raw);
+    chargeTtsExtra(chatId, over);
+    scheduleSave();
+    await bot.deleteMessage(chatId, wait.message_id).catch(() => {});
+    await bot.sendVoice(
+      chatId,
+      audio,
+      { caption: withPromo('', 'ovoz'), parse_mode: 'HTML', filename: 'ovoz.ogg' },
+      { contentType: 'audio/ogg', reply_markup: mainKeyboardFor(chatId).reply_markup }
+    );
+    await bot.sendMessage(
+      chatId,
+      `Yana ovoz kerak bo'lsa, avval «${BTN_TTS}» tugmasini bosing.`
+    ).catch(() => {});
+  } catch (e) {
+    console.error('TTS xato:', e.message);
+    const msg = /quota_exceeded/i.test(e.message || '')
+      ? '⚠️ Ovoz xizmatining oylik limiti tugagan. Limit yangilangach yana ishlaydi.'
+      : 'Xatolik yuz berdi. Qayta urinib ko\'ring.';
+    await bot.editMessageText(msg, {
+      chat_id: chatId,
+      message_id: wait.message_id,
+    }).catch(() => {});
+  }
+}
+
+// Rasm (kitob beti va h.k.) TTS rejimida yuborilsa: OCR qilib ovozga aylantiramiz
+async function handleTtsMedia(msg, chatId) {
+  const curMode = mode.get(chatId) || 'main';
+  if (curMode !== 'tts' || Date.now() - (ttsAt.get(chatId) || 0) > TTS_WINDOW_MS) return false;
+  const isImageMsg = Array.isArray(msg.photo) && msg.photo.length > 0
+    ? true
+    : !!(msg.document && /^image\//i.test(msg.document.mime_type || ''));
+  if (!isImageMsg) return false;
+  if (!(await checkSubscribed(chatId))) {
+    await sendSubscriptionPrompt(chatId);
+    return true;
+  }
+  const img = extractPdfImage(msg);
+  if (!img || img.error) {
+    await bot.sendMessage(
+      chatId,
+      img && img.error === 'format'
+        ? 'Faqat JPG yoki PNG rasm yuboring.'
+        : 'Rasm juda katta. Kichikroq rasm yuboring.'
+    );
+    return true;
+  }
+  const wait = await bot.sendMessage(chatId, '⏳ Rasmdagi matn o\'qilmoqda...');
+  try {
+    const buf = await downloadTelegramFile(bot, img.fileId);
+    const { text, confidence } = await pdfOcr(buf);
+    const letters = (text.match(/[\p{L}\p{N}]/gu) || []).length;
+    if (letters < 2 || confidence < PDF_MIN_CONFIDENCE) {
+      await bot
+        .editMessageText('❌ Rasmdagi matn aniq o\'qilmadi. Rasm tiniq va faqat bosma harflarda bo\'lsin.', {
+          chat_id: chatId,
+          message_id: wait.message_id,
+        })
+        .catch(() => {});
+      return true;
+    }
+    const ocrText = String(text || '').replace(/\s+/g, ' ').trim();
+    const chk = ttsLimitCheck(chatId, ocrText);
+    await bot.deleteMessage(chatId, wait.message_id).catch(() => {});
+    mode.set(chatId, 'main');
+    ttsAt.delete(chatId);
+    if (!chk.ok) {
+      await sendTtsLimitNotice(chatId, chk.len);
+      return true;
+    }
+    await generateAndSendTts(chatId, ocrText, chk.over);
+  } catch (e) {
+    console.error('Rasmdan ovoz xato:', e.message);
+    await bot
+      .editMessageText('❌ Xatolik yuz berdi. Qayta urinib ko\'ring.', {
+        chat_id: chatId,
+        message_id: wait.message_id,
+      })
+      .catch(() => {});
+  }
+  return true;
+}
+
 async function cancelPdfFlow(chatId) {
   pdfSessions.delete(chatId);
   mode.set(chatId, 'main');
@@ -4714,7 +4946,7 @@ bot.onText(/^\/start/, async (msg) => {
     chatId,
     `Assalomu alaykum, ${userName}! 👋\n\n` +
       `Mening qo'limdan keladigan ishlar:\n\n` +
-      `${BTN_TTS} — istalgan matnni ovozga aylantiraman. Tezlik va harakterni sozlash mumkin.\n` +
+      `${BTN_TTS} — matn yoki kitob beti rasmini ovozga aylantiraman. Bepul limit: ${TTS_FREE_CHARS} belgi.\n` +
       `${BTN_PDF} — rasmlardagi yozuvni o'qib, nomli PDF fayl yarataman (bir vaqtda 10 tagacha rasm).\n` +
       `🎵 Musiqa qidirish — tugma bosmasdan qo'shiq yoki ijrochi nomini yozsangiz, qo'shiqni topib yuklab beraman.\n` +
       `📸 Instagram — ochiq post yoki Reel havolasini yuborsangiz, video va rasmlarni yuklab beraman.\n` +
@@ -4744,6 +4976,7 @@ bot.on('message', async (msg) => {
   }
   if (!msg.text) {
     if (await handleCloneMedia(msg, chatId)) return;
+    if (await handleTtsMedia(msg, chatId)) return;
     await handlePdfMedia(msg, chatId);
     return;
   }
@@ -4991,7 +5224,12 @@ bot.on('message', async (msg) => {
   if (raw === BTN_TTS) {
     mode.set(chatId, 'tts');
     ttsAt.set(chatId, Date.now());
-    await bot.sendMessage(chatId, 'Matni yozing, men uni ovozga aylantirib beraman.', mainKeyboardFor(chatId));
+    await bot.sendMessage(
+      chatId,
+      `Matni yozing yoki kitob betini rasmga olib yuboring — ovozga aylantiraman. 🎤\n\n` +
+        `ℹ️ Bepul limit: bir marta ${TTS_FREE_CHARS} belgi. Limitdan oshsa, paket sotib olish mumkin.`,
+      mainKeyboardFor(chatId)
+    );
     return;
   }
 
@@ -5065,38 +5303,12 @@ bot.on('message', async (msg) => {
   if (curMode === 'tts' && Date.now() - (ttsAt.get(chatId) || 0) <= TTS_WINDOW_MS) {
     mode.set(chatId, 'main');
     ttsAt.delete(chatId);
-    const wait = await bot.sendMessage(chatId, '⏳ Ovoz tayyorlanmoqda...');
-    try {
-      const audio = await textToSpeech(raw, chatId);
-      const stNow = getSettings(chatId);
-      addHistory(chatId, {
-        t: Date.now(),
-        text: raw,
-        s: { speed: stNow.speed, gender: stNow.gender, character: stNow.character },
-      });
-      addUsage(chatId, 'tts', raw);
-      scheduleSave();
-      await bot.deleteMessage(chatId, wait.message_id).catch(() => {});
-      await bot.sendVoice(
-        chatId,
-        audio,
-        { caption: withPromo('', 'ovoz'), parse_mode: 'HTML', filename: 'ovoz.ogg' },
-        { contentType: 'audio/ogg', reply_markup: mainKeyboardFor(chatId).reply_markup }
-      );
-      await bot.sendMessage(
-        chatId,
-        `Yana ovoz kerak bo'lsa, avval «${BTN_TTS}» tugmasini bosing.`
-      ).catch(() => {});
-    } catch (e) {
-      console.error('TTS xato:', e.message);
-      const msg = /quota_exceeded/i.test(e.message || '')
-        ? '⚠️ Ovoz xizmatining oylik limiti tugagan. Limit yangilangach yana ishlaydi.'
-        : 'Xatolik yuz berdi. Qayta urinib ko\'ring.';
-      await bot.editMessageText(msg, {
-        chat_id: chatId,
-        message_id: wait.message_id,
-      }).catch(() => {});
+    const chk = ttsLimitCheck(chatId, raw);
+    if (!chk.ok) {
+      await sendTtsLimitNotice(chatId, chk.len);
+      return;
     }
+    await generateAndSendTts(chatId, raw, chk.over);
     return;
   }
 
@@ -5150,6 +5362,43 @@ async function handleCallback(q) {
     return;
   }
   if (await handleAdminCallback(chatId, data, msg, answer)) return;
+
+  // --- TTS limitini sotib olish ---
+  if (type === 'ttsbuy') {
+    await answer();
+    await bot.sendMessage(
+      chatId,
+      `💳 Limitni oshirish\n\n` +
+        `1. 📦 ${TTS_PACK_CHARS} belgi — ${fmtSom(TTS_PACK_PRICE)} so'm\n\n` +
+        `Sotib olish uchun «✅ Sotib olaman» tugmasini bosing. Admin to'lovni tekshirib, limitni ochib beradi.`,
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: '✅ Sotib olaman', callback_data: 'ttsbuypay:0' }],
+            [{ text: '❌ Bekor qilish', callback_data: 'ttsbuyx:0' }],
+          ],
+        },
+      }
+    );
+    return;
+  }
+  if (type === 'ttsbuyx') {
+    await answer();
+    await bot.editMessageText('❌ Sotib olish bekor qilindi.', {
+      chat_id: chatId,
+      message_id: msg.message_id,
+    }).catch(() => {});
+    return;
+  }
+  if (type === 'ttsbuypay') {
+    await answer();
+    await bot.editMessageText('⏳ So\'rov yuborilmoqda...', {
+      chat_id: chatId,
+      message_id: msg.message_id,
+    }).catch(() => {});
+    await submitTtsPurchase(chatId);
+    return;
+  }
 
   // --- YouTube video tugmalari ---
   if (type === 'yv') {
