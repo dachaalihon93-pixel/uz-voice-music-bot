@@ -81,6 +81,9 @@ const BTN_SETTINGS = '⚙️ Ovoz sozlamalari';
 const BTN_FEEDBACK = '📨 Takliflar va murojaatlar';
 const BTN_SHARE = '🔗 Botni ulashish';
 const BTN_ACCOUNT = '💰 Mening hisobim';
+const BTN_WITHDRAW = '💸 Yechib olish';
+const BTN_WD_CARD = '💳 Kartaga';
+const BTN_WD_PHONE = '📱 Telefon raqam';
 const BTN_FB_SUGGEST = '💡 Taklif';
 const BTN_FB_REQUEST = '❗ Murojaat';
 const fbPending = new Map(); // chatId -> 'taklif' | 'murojaat'
@@ -2225,7 +2228,11 @@ const TEXTS_PAGE = 8;
 
 // Referal tizimi: do'st -> { by: taklif qilgan id, t: qo'shilgan vaqt, ua: birinchi foydalanish vaqti }
 const REF_REWARD = 2000;
+const WD_MIN = 20000;
 const referrals = new Map();
+// Yechib olish so'rovlari: { t, uid, amount, method: 'card'|'phone', target, status }
+const withdrawals = [];
+const wdPending = new Map(); // chatId -> yechib olish summasi
 
 // Xizmatlar foydalanish jurnali: id -> [{ t, f (xizmat id), d (tafsilot: link, nom, matn) }]
 // Yangi xizmat qo'shilsa, uning kodi shu yerga yozilmasa ham jurnalga tushadi va statistikada ko'rinadi.
@@ -2402,6 +2409,7 @@ function applyData(d) {
     for (const e of arr || []) mergeUsage(k, e);
   }
   for (const [k, v] of Object.entries(d.referrals || {})) mergeReferral(k, v);
+  for (const w of d.withdrawals || []) mergeWithdrawal(w);
 }
 
 function applyLegacy() {
@@ -2443,6 +2451,7 @@ function dataObject() {
     texts: Object.fromEntries(history),
     usage: Object.fromEntries(usage),
     referrals: Object.fromEntries(referrals),
+    withdrawals,
   };
 }
 
@@ -2684,6 +2693,35 @@ function referralStats(uid) {
 
 function fmtSom(n) {
   return String(Math.round(Number(n) || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+}
+
+function mergeWithdrawal(w) {
+  if (!w || !w.uid || !w.t || !w.amount || !w.method || !w.target) return;
+  const key = `${Number(w.t)}|${Number(w.uid)}|${Number(w.amount)}|${w.method}|${w.target}`;
+  if (withdrawals.some((x) => `${Number(x.t)}|${Number(x.uid)}|${Number(x.amount)}|${x.method}|${x.target}` === key)) return;
+  withdrawals.push({
+    t: Number(w.t),
+    uid: Number(w.uid),
+    amount: Number(w.amount),
+    method: String(w.method),
+    target: String(w.target),
+    status: w.status || 'pending',
+  });
+  withdrawals.sort((a, b) => a.t - b.t);
+  if (withdrawals.length > 5000) withdrawals.splice(0, withdrawals.length - 5000);
+}
+
+function withdrawnTotal(uid) {
+  uid = Number(uid);
+  let n = 0;
+  for (const w of withdrawals) {
+    if (Number(w.uid) === uid && w.status !== 'rejected') n += Number(w.amount) || 0;
+  }
+  return n;
+}
+
+function availableBalance(uid) {
+  return Math.max(0, referralStats(uid).balance - withdrawnTotal(uid));
 }
 
 // Foydalanuvchi botni bloklaganini xato orqali aniqlaymiz (403 Forbidden)
@@ -3391,16 +3429,200 @@ async function showShareMenu(chatId) {
 
 async function showAccount(chatId) {
   mode.set(chatId, 'main');
+  wdPending.delete(chatId);
   const st = referralStats(chatId);
+  const withdrawn = withdrawnTotal(chatId);
+  const balance = Math.max(0, st.balance - withdrawn);
   const text =
     `💰 Mening hisobim\n\n` +
     `👥 Taklif qilgan do'stlarim: ${st.total} ta\n` +
     `✅ Faol do'stlar: ${st.active} ta\n` +
     `⏳ Faol bo'lmagan do'stlar: ${st.inactive} ta\n` +
     (st.gone ? `🚫 Botni o'chirib tashlaganlar: ${st.gone} ta (hisoblanmaydi)\n` : '') +
-    `\n💵 Hisobim: ${fmtSom(st.balance)} so'm\n` +
+    `\n💵 Hisobim: ${fmtSom(balance)} so'm\n` +
+    (withdrawn ? `💸 Yechib olingan: ${fmtSom(withdrawn)} so'm\n` : '') +
     `Har bir faol do'st uchun ${fmtSom(REF_REWARD)} so'm beriladi.`;
-  await bot.sendMessage(chatId, text, mainKeyboardFor(chatId));
+  await bot.sendMessage(chatId, text, {
+    reply_markup: {
+      inline_keyboard: [[{ text: BTN_WITHDRAW, callback_data: 'wdr' }], [{ text: '🔄 Yangilash', callback_data: 'acco' }]],
+    },
+  });
+}
+
+async function askWithdrawAmount(chatId) {
+  mode.set(chatId, 'wd_amount');
+  wdPending.delete(chatId);
+  await bot.sendMessage(
+    chatId,
+    `💸 Yechib olish\n\nYechib olmoqchi bo'lgan miqdorni yozing.\nNamuna: 40000\n\nMinimal miqdor: ${fmtSom(WD_MIN)} so'm.`,
+    kb([[{ text: BTN_BACK }]])
+  );
+}
+
+async function askWithdrawMethod(chatId, amount) {
+  mode.set(chatId, 'wd_method');
+  wdPending.set(chatId, amount);
+  await bot.sendMessage(
+    chatId,
+    `💸 Miqdor: ${fmtSom(amount)} so'm\n\nQanday usulda olmoqchisiz? Kerakli tugmani tanlang:`,
+    kb([[{ text: BTN_WD_CARD }, { text: BTN_WD_PHONE }], [{ text: BTN_BACK }]])
+  );
+}
+
+async function submitWithdrawal(chatId, method, target) {
+  const amount = Number(wdPending.get(chatId)) || 0;
+  wdPending.delete(chatId);
+  mode.set(chatId, 'main');
+  if (!amount || amount < WD_MIN) {
+    await askWithdrawAmount(chatId);
+    return;
+  }
+  const avail = availableBalance(chatId);
+  if (amount > avail) {
+    await bot.sendMessage(
+      chatId,
+      `❌ Hisobingizda yetarli mablag' yo'q.\n\nYechib olinadigan balans: ${fmtSom(avail)} so'm.`,
+      mainKeyboardFor(chatId)
+    );
+    return;
+  }
+  const w = { t: Date.now(), uid: Number(chatId), amount, method, target, status: 'pending' };
+  withdrawals.push(w);
+  if (withdrawals.length > 5000) withdrawals.splice(0, withdrawals.length - 5000);
+  scheduleSave();
+  console.log('Yechib olish so\'rovi:', chatId, amount, method, target);
+  const u = users.get(Number(chatId));
+  const label = method === 'card' ? '💳 Karta' : '📱 Telefon raqam';
+  const header =
+    `💸 Yangi yechib olish so'rovi\n\n` +
+    `👤 Kimdan: ${u ? userLabel(u) : 'Nomsiz'}\n` +
+    `🆔 ID: ${chatId}\n` +
+    `💵 Summa: ${fmtSom(amount)} so'm\n` +
+    `${label}: ${target}\n` +
+    `🕒 Vaqt: ${fmtUz(w.t)}`;
+  const adminIds = new Set([SUPER_ADMIN, ...admins.keys()]);
+  for (const aid of adminIds) {
+    try {
+      await bot.sendMessage(aid, header);
+    } catch (e) {
+      console.error('Yechib olish xabari xato:', aid, e.message);
+    }
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  await bot.sendMessage(
+    chatId,
+    `✅ Yechib olish so'rovingiz qabul qilindi.\n\n💵 Summa: ${fmtSom(amount)} so'm\n${label}: ${target}\n\nSo'rov adminlarga yuborildi. Tez orada siz bilan bog'lanadilar.`,
+    mainKeyboardFor(chatId)
+  );
+}
+
+async function handleWithdrawInput(msg, chatId, raw) {
+  const m = mode.get(chatId) || '';
+  if (!m.startsWith('wd_')) return false;
+  if (m === 'wd_amount') {
+    if (raw === BTN_BACK) {
+      await showAccount(chatId);
+      return true;
+    }
+    const amount = Number(String(raw).replace(/[^\d]/g, ''));
+    if (!amount) {
+      await bot.sendMessage(chatId, 'Iltimos, faqat raqam yozing. Namuna: 40000', kb([[{ text: BTN_BACK }]]));
+      return true;
+    }
+    if (amount < WD_MIN) {
+      await bot.sendMessage(
+        chatId,
+        `❌ ${fmtSom(WD_MIN)} so'mdan kam miqdorni yechib bo'lmaydi.\n\nMinimal yechib olish miqdori: ${fmtSom(WD_MIN)} so'm. Kattaroq miqdorni yozing.`,
+        kb([[{ text: BTN_BACK }]])
+      );
+      return true;
+    }
+    const avail = availableBalance(chatId);
+    if (amount > avail) {
+      await bot.sendMessage(
+        chatId,
+        `❌ Hisobingizda buncha mablag' yo'q.\n\nYechib olinadigan balans: ${fmtSom(avail)} so'm.`,
+        kb([[{ text: BTN_BACK }]])
+      );
+      return true;
+    }
+    await askWithdrawMethod(chatId, amount);
+    return true;
+  }
+  if (m === 'wd_method') {
+    if (raw === BTN_BACK) {
+      await askWithdrawAmount(chatId);
+      return true;
+    }
+    if (raw === BTN_WD_CARD) {
+      mode.set(chatId, 'wd_card');
+      await bot.sendMessage(
+        chatId,
+        '💳 Iltimos, kartani yozing va yuboring.\n\nNamuna: 1234 1234 1234 1234',
+        kb([[{ text: BTN_BACK }]])
+      );
+      return true;
+    }
+    if (raw === BTN_WD_PHONE) {
+      mode.set(chatId, 'wd_phone');
+      await bot.sendMessage(
+        chatId,
+        '📱 Iltimos, telefon raqamni yozing va yuboring.\n\nNamuna: +998 90 123 45 67',
+        kb([[{ text: BTN_BACK }]])
+      );
+      return true;
+    }
+    const amount = wdPending.get(chatId);
+    if (!amount) {
+      await askWithdrawAmount(chatId);
+      return true;
+    }
+    await bot.sendMessage(
+      chatId,
+      'Tugmalardan birini tanlang:',
+      kb([[{ text: BTN_WD_CARD }, { text: BTN_WD_PHONE }], [{ text: BTN_BACK }]])
+    );
+    return true;
+  }
+  if (m === 'wd_card') {
+    if (raw === BTN_BACK) {
+      const a = wdPending.get(chatId);
+      if (a) await askWithdrawMethod(chatId, a);
+      else await askWithdrawAmount(chatId);
+      return true;
+    }
+    const digits = String(raw).replace(/\D/g, '');
+    if (digits.length !== 16) {
+      await bot.sendMessage(
+        chatId,
+        "❌ Karta raqami 16 xonali bo'lishi kerak.\n\nNamuna: 1234 1234 1234 1234",
+        kb([[{ text: BTN_BACK }]])
+      );
+      return true;
+    }
+    await submitWithdrawal(chatId, 'card', digits.replace(/(.{4})/g, '$1 ').trim());
+    return true;
+  }
+  if (m === 'wd_phone') {
+    if (raw === BTN_BACK) {
+      const a = wdPending.get(chatId);
+      if (a) await askWithdrawMethod(chatId, a);
+      else await askWithdrawAmount(chatId);
+      return true;
+    }
+    const digits = String(raw).replace(/\D/g, '');
+    if (digits.length < 9 || digits.length > 15) {
+      await bot.sendMessage(
+        chatId,
+        "❌ Telefon raqam noto'g'ri.\n\nNamuna: +998 90 123 45 67",
+        kb([[{ text: BTN_BACK }]])
+      );
+      return true;
+    }
+    await submitWithdrawal(chatId, 'phone', String(raw).trim());
+    return true;
+  }
+  return false;
 }
 
 async function showFeedbackMenu(chatId) {
@@ -4153,6 +4375,8 @@ bot.on('message', async (msg) => {
     await showAccount(chatId);
     return;
   }
+  // --- Yechib olish bosqichlari ---
+  if (await handleWithdrawInput(msg, chatId, raw)) return;
   if (await handleAdminInput(msg, chatId, raw, text)) return;
   const curMode = mode.get(chatId) || 'main';
 
@@ -4411,6 +4635,11 @@ async function handleCallback(q) {
   if (type === 'acco') {
     await answer();
     await showAccount(chatId);
+    return;
+  }
+  if (type === 'wdr') {
+    await answer();
+    await askWithdrawAmount(chatId);
     return;
   }
   if (isBlocked(chatId)) {
