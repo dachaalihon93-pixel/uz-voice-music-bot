@@ -95,6 +95,27 @@ const BTN_BACK = '⬅️ Ortga';
 
 const CHECK = '✅ ';
 
+// Har bir natija ostidagi bot havolasi
+const PROMO_BOT = '@universal_rebot';
+const PROMO_URL = 'https://t.me/universal_rebot';
+
+function escHtml(text) {
+  return String(text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function promoText(kind) {
+  return `Ushbu ${kind} <a href="${PROMO_URL}">${PROMO_BOT}</a> boti orqali yuklandi`;
+}
+
+function withPromo(caption, kind) {
+  const footer = promoText(kind);
+  const base = String(caption || '').trim().slice(0, Math.max(0, 1000 - footer.length - 2));
+  return base ? base + '\n\n' + footer : footer;
+}
+
 const SPEEDS = [
   { id: 'slow', label: '🐢 Sekin', speed: 0.85 },
   { id: 'normal', label: '▶️ Odatiy', speed: 1.0 },
@@ -683,7 +704,8 @@ async function downloadInstagram(chatId, url) {
         try {
           const buf = await sendIgByUrl(chatId, list[i]);
           const filename = list.length > 1 ? `video-${i + 1}.mp4` : 'video.mp4';
-          const opts = i === list.length - 1 ? { reply_markup: mainKeyboardFor(chatId).reply_markup } : {};
+          const opts = { caption: withPromo('', 'video'), parse_mode: 'HTML' };
+          if (i === list.length - 1) opts.reply_markup = mainKeyboardFor(chatId).reply_markup;
           await bot.sendVideo(chatId, buf, opts, { filename });
           sent = true;
           okCount++;
@@ -704,7 +726,7 @@ async function downloadInstagram(chatId, url) {
       for (const iurl of list) {
         try {
           const buf = await sendIgByUrl(chatId, iurl);
-          await bot.sendPhoto(chatId, buf);
+          await bot.sendPhoto(chatId, buf, { caption: withPromo('', 'rasm'), parse_mode: 'HTML' });
           sent = true;
           okCount++;
         } catch (e) {
@@ -732,10 +754,15 @@ async function downloadInstagram(chatId, url) {
 
     await bot.deleteMessage(chatId, wait.message_id).catch(() => {});
     const isVideo = /\.(mp4|mov|webm|mkv)$/i.test(file);
+    const igOpts = {
+      caption: withPromo('', isVideo ? 'video' : 'fayl'),
+      parse_mode: 'HTML',
+      reply_markup: mainKeyboardFor(chatId).reply_markup,
+    };
     if (isVideo) {
-      await bot.sendVideo(chatId, fs.createReadStream(fullPath), { reply_markup: mainKeyboardFor(chatId).reply_markup }, { filename: file });
+      await bot.sendVideo(chatId, fs.createReadStream(fullPath), igOpts, { filename: file });
     } else {
-      await bot.sendDocument(chatId, fs.createReadStream(fullPath), { reply_markup: mainKeyboardFor(chatId).reply_markup }, { filename: file });
+      await bot.sendDocument(chatId, fs.createReadStream(fullPath), igOpts, { filename: file });
     }
     addUsage(chatId, 'instagram', `${url} — 1 ta ${isVideo ? 'video' : 'fayl'}`);
   } catch (e) {
@@ -1007,18 +1034,18 @@ async function sendVideoInParts(chatId, file, meta, height, status) {
     for await (const part of iterateMediaParts(file, partsDir, 'qism', ext)) {
       sent++;
       if (sent === 1 && status) await bot.deleteMessage(chatId, status.message_id).catch(() => {});
-      const caption = `🎬 ${meta.title}\n📺 ${height}p · ${sent}-qism`.slice(0, 1000);
+      const caption = withPromo(`🎬 ${escHtml(meta.title)}\n📺 ${height}p · ${sent}-qism`, 'video');
       const filename = `${name} - ${height}p - ${sent}-qism.${ext}`;
       try {
         await bot.sendVideo(
           chatId,
           fs.createReadStream(part.file),
-          { caption, supports_streaming: true },
+          { caption, parse_mode: 'HTML', supports_streaming: true },
           { filename }
         );
       } catch (e) {
         console.error('Video qism yuborish xato:', e.message);
-        await bot.sendDocument(chatId, fs.createReadStream(part.file), { caption }, { filename });
+        await bot.sendDocument(chatId, fs.createReadStream(part.file), { caption, parse_mode: 'HTML' }, { filename });
       }
       if (part.file !== file) fs.rmSync(part.file, { force: true });
     }
@@ -1042,7 +1069,7 @@ async function sendAudioInParts(chatId, file, meta, ext, status) {
     if (status) await bot.deleteMessage(chatId, status.message_id).catch(() => {});
     for await (const part of iterateMediaParts(file, partsDir, 'qism', safeExt, true)) {
       sent++;
-      const caption = `🎵 ${meta.title}\n📦 ${sent}-qism`.slice(0, 1000);
+      const caption = withPromo(`🎵 ${escHtml(meta.title)}\n📦 ${sent}-qism`, 'musiqa');
       const filename = `${name} - ${sent}-qism.${safeExt}`;
       try {
         await bot.sendAudio(
@@ -1052,12 +1079,13 @@ async function sendAudioInParts(chatId, file, meta, ext, status) {
             title: `${meta.title} (${sent}-qism)`.slice(0, 64),
             performer: (meta.uploader || '').slice(0, 64),
             caption,
+            parse_mode: 'HTML',
           },
           { filename, contentType: safeExt === 'mp3' ? 'audio/mpeg' : 'audio/mp4' }
         );
       } catch (e) {
         console.error('Musiqa qism yuborish xato:', e.message);
-        await bot.sendDocument(chatId, fs.createReadStream(part.file), { caption }, { filename });
+        await bot.sendDocument(chatId, fs.createReadStream(part.file), { caption, parse_mode: 'HTML' }, { filename });
       }
       if (part.file !== file) fs.rmSync(part.file, { force: true });
     }
@@ -1144,7 +1172,8 @@ async function downloadYtVideo(chatId, id, height) {
       chatId,
       fs.createReadStream(file),
       {
-        caption: `🎬 ${meta.title}\n📺 ${height}p`.slice(0, 1000),
+        caption: withPromo(`🎬 ${escHtml(meta.title)}\n📺 ${height}p`, 'video'),
+        parse_mode: 'HTML',
         supports_streaming: true,
         reply_markup: mainKeyboardFor(chatId).reply_markup,
       },
@@ -1239,6 +1268,8 @@ async function downloadYtAudio(chatId, metaOrId) {
           title: meta.title.slice(0, 64),
           performer: (meta.uploader || '').slice(0, 64),
           duration: Math.round(meta.duration || 0),
+          caption: withPromo('', 'musiqa'),
+          parse_mode: 'HTML',
           reply_markup: mainKeyboardFor(chatId).reply_markup,
         },
         { filename: `${name}.${ext}`, contentType: ext === 'mp3' ? 'audio/mpeg' : 'audio/mp4' }
@@ -1247,7 +1278,7 @@ async function downloadYtAudio(chatId, metaOrId) {
       await bot.sendDocument(
         chatId,
         fs.createReadStream(fullPath),
-        { reply_markup: mainKeyboardFor(chatId).reply_markup },
+        { caption: withPromo('', 'musiqa'), parse_mode: 'HTML', reply_markup: mainKeyboardFor(chatId).reply_markup },
         { filename: `${name}.${ext || 'mp3'}` }
       );
     }
@@ -2218,12 +2249,14 @@ async function downloadMusic(chatId, item) {
           title: item.title.slice(0, 64),
           performer: (item.uploader || '').slice(0, 64),
           duration: Math.round(item.duration || 0),
+          caption: withPromo('', 'musiqa'),
+          parse_mode: 'HTML',
           reply_markup: mainKeyboardFor(chatId).reply_markup,
         },
         { filename: file, contentType: ext === 'mp3' ? 'audio/mpeg' : 'audio/mp4' }
       );
     } else {
-      await bot.sendDocument(chatId, buf, { reply_markup: mainKeyboardFor(chatId).reply_markup }, { filename: file });
+      await bot.sendDocument(chatId, buf, { caption: withPromo('', 'musiqa'), parse_mode: 'HTML', reply_markup: mainKeyboardFor(chatId).reply_markup }, { filename: file });
     }
     console.log('Audio yuborildi:', item.id, `${Date.now() - tSend}ms`);
     addUsage(
@@ -3984,7 +4017,7 @@ async function handleAdminCallback(chatId, data, msg, answer) {
           chatId,
           `📝 Matn (${u ? userLabel(u) : uid} · ${fmtUz(item.t)}):\n\n${item.text}`
         );
-        await bot.sendVoice(chatId, audio, { filename: 'ovoz.ogg' }, { contentType: 'audio/ogg' });
+        await bot.sendVoice(chatId, audio, { filename: 'ovoz.ogg' }, { contentType: 'audio/ogg', caption: withPromo('', 'ovoz'), parse_mode: 'HTML' });
       } catch (e) {
         console.error('Statistika ovoz xato:', e.message);
         await bot.sendMessage(chatId, '❌ Ovozni tayyorlab bo\'lmadi. Qayta urinib ko\'ring.').catch(() => {});
@@ -4329,7 +4362,8 @@ async function processPdfToSend(chatId, images, title, fileName) {
       chatId,
       pdf,
       {
-        caption: `📄 ${fileName}\n${images.length} bet`,
+        caption: withPromo(`📄 ${escHtml(fileName)}\n${images.length} bet`, 'PDF'),
+        parse_mode: 'HTML',
         reply_markup: mainKeyboardFor(chatId).reply_markup,
       },
       { filename: fileName, contentType: 'application/pdf' }
@@ -4658,7 +4692,7 @@ bot.on('message', async (msg) => {
       await bot.sendVoice(
         chatId,
         audio,
-        { filename: 'ovoz.ogg' },
+        { caption: withPromo('', 'ovoz'), parse_mode: 'HTML', filename: 'ovoz.ogg' },
         { contentType: 'audio/ogg', reply_markup: mainKeyboardFor(chatId).reply_markup }
       );
       await bot.sendMessage(
