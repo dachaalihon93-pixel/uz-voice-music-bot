@@ -97,8 +97,17 @@ const BTN_BACK = '⬅️ Ortga';
 
 // TTS belgi limiti va sotib olinadigan paket (paket narxi admin panelda o'zgartiriladi)
 const TTS_FREE_CHARS = 700;
-let ttsPackChars = 1000;
-let ttsPackPrice = 12000;
+let ttsPacks = [{ chars: 1000, price: 12000 }];
+// Foydalanuvchi tanlagan paket: chatId -> paket indeksi
+const ttsPick = new Map();
+function ttsPackAt(i) {
+  const idx = Number(i);
+  if (Number.isInteger(idx) && idx >= 0 && idx < ttsPacks.length) return { idx, ...ttsPacks[idx] };
+  return { idx: 0, ...ttsPacks[0] };
+}
+function ttsPackLines() {
+  return ttsPacks.map((p, i) => `${i + 1}. ${p.chars} belgi — ${fmtSom(p.price)} so'm`).join('\n');
+}
 
 const CHECK = '✅ ';
 
@@ -2716,9 +2725,13 @@ function applyData(d) {
   for (const id of d.subscribedOnce || []) subscribedOnce.add(Number(id));
   for (const id of d.left || []) leftUsers.add(Number(id));
   if (typeof d.paymentCard === 'string') paymentCard = d.paymentCard;
-  if (d.ttsPack && Number(d.ttsPack.chars) > 0 && Number(d.ttsPack.price) > 0) {
-    ttsPackChars = Math.floor(Number(d.ttsPack.chars));
-    ttsPackPrice = Math.floor(Number(d.ttsPack.price));
+  if (Array.isArray(d.ttsPacks)) {
+    const arr = d.ttsPacks
+      .filter((p) => p && Number(p.chars) > 0 && Number(p.price) > 0)
+      .map((p) => ({ chars: Math.floor(Number(p.chars)), price: Math.floor(Number(p.price)) }));
+    if (arr.length) ttsPacks = arr;
+  } else if (d.ttsPack && Number(d.ttsPack.chars) > 0 && Number(d.ttsPack.price) > 0) {
+    ttsPacks = [{ chars: Math.floor(Number(d.ttsPack.chars)), price: Math.floor(Number(d.ttsPack.price)) }];
   }
   for (const e of d.events || []) addEvent(e);
   for (const [k, arr] of Object.entries(d.texts || {})) {
@@ -2798,7 +2811,7 @@ function dataObject() {
     subscribedOnce: [...subscribedOnce],
     left: [...leftUsers],
     paymentCard,
-    ttsPack: { chars: ttsPackChars, price: ttsPackPrice },
+    ttsPacks,
     events,
     texts: Object.fromEntries(history),
     usage: Object.fromEntries(usage),
@@ -3205,18 +3218,20 @@ async function showAdminPanel(chatId, notice) {
   await bot.sendMessage(chatId, text, adminKeyboardFor(chatId));
 }
 
-async function showPaySettings(chatId) {
+async function showPaySettings(chatId, notice) {
   mode.set(chatId, 'admin');
   const text =
+    (notice ? notice + '\n\n' : '') +
     `💳 To'lov sozlamalari\n\n` +
     `💳 To'lov kartasi: ${paymentCard || "yo'q"}\n` +
-    `📦 Paket: ${ttsPackChars} belgi — ${fmtSom(ttsPackPrice)} so'm\n\n` +
+    `📦 Paketlar:\n${ttsPackLines()}\n\n` +
     `O'zgartirish uchun quyidagi tugmalardan birini bosing.`;
   await bot.sendMessage(chatId, text, {
     reply_markup: {
       inline_keyboard: [
         [{ text: '💳 Kartani o\'zgartirish', callback_data: 'apaycard:0' }],
-        [{ text: '💴 Paket narxini o\'zgartirish', callback_data: 'apaypack:0' }],
+        [{ text: '➕ Paket qo\'shish', callback_data: 'apaypack:0' }],
+        [{ text: '🗑 Paketni o\'chirish', callback_data: 'apaypdel:-1' }],
       ],
     },
   });
@@ -4221,7 +4236,7 @@ async function handleAdminInput(msg, chatId, raw, text) {
     if (curMode === 'admin_pack') {
       if (!hasPerm(chatId, 'payment')) { await showAdminPanel(chatId); return true; }
       if (raw === BTN_BACK) {
-        await showAdminPanel(chatId, 'Paket narxi o\'zgartirilmadi.');
+        await showPaySettings(chatId, 'Paket qo\'shilmadi.');
         return true;
       }
       const nums = String(raw)
@@ -4239,12 +4254,12 @@ async function handleAdminInput(msg, chatId, raw, text) {
         );
         return true;
       }
-      ttsPackChars = Math.floor(chars);
-      ttsPackPrice = Math.floor(price);
+      ttsPacks.push({ chars: Math.floor(chars), price: Math.floor(price) });
       saveData();
-      await showAdminPanel(
+      const np = ttsPacks[ttsPacks.length - 1];
+      await showPaySettings(
         chatId,
-        `✅ Paket narxi saqlandi:\n📦 ${ttsPackChars} belgi — ${fmtSom(ttsPackPrice)} so'm`
+        `✅ Paket qo'shildi (${ttsPacks.length}-raqam):\n📦 ${np.chars} belgi — ${fmtSom(np.price)} so'm`
       );
       return true;
     }
@@ -4327,7 +4342,7 @@ async function handleAdminCallback(chatId, data, msg, answer) {
       })
       .catch(() => {});
   };
-  const adminTypes = ['aul', 'aus', 'aums', 'aum', 'aub', 'aua', 'aue', 'aur', 'aurx', 'apv', 'aup', 'apaycard', 'apaypack', 'ast', 'astb', 'astu', 'asv', 'afsp', 'afsu', 'afsd', 'mcok', 'mcno', 'mcd', 'mcy', 'mcdelno', 'anoop', 'ttpok', 'ttprej'];
+  const adminTypes = ['aul', 'aus', 'aums', 'aum', 'aub', 'aua', 'aue', 'aur', 'aurx', 'apv', 'aup', 'apaycard', 'apaypack', 'apaypdel', 'ast', 'astb', 'astu', 'asv', 'afsp', 'afsu', 'afsd', 'mcok', 'mcno', 'mcd', 'mcy', 'mcdelno', 'anoop', 'ttpok', 'ttprej'];
   if (!adminTypes.includes(type)) return false;
   if (type === 'anoop') { await answer(); return true; }
   const needPerm = (perm) => !hasPerm(chatId, perm);
@@ -4339,8 +4354,42 @@ async function handleAdminCallback(chatId, data, msg, answer) {
       mode.set(chatId, type === 'apaycard' ? 'admin_card' : 'admin_pack');
       const prompt = type === 'apaycard'
         ? `💳 To'lov kartasi\n\nHozirgi karta: ${paymentCard || "yo'q"}\n\nYangi karta raqamini yozing va yuboring.\nNamuna: 8600 1234 5678 9012`
-        : `💴 Paket narxi\n\nHozirgi paket: ${ttsPackChars} belgi — ${fmtSom(ttsPackPrice)} so'm\n\nYangi belgi soni va narxini bitta xabarda yozing.\nNamuna: 1000 12000`;
+        : `➕ Paket qo'shish\n\nHozirgi paketlar:\n${ttsPackLines()}\n\nYangi paket ro'yxat oxiriga qo'shiladi.\nBelgi soni va narxini bitta xabarda yozing.\nNamuna: 1000 12000`;
       await bot.sendMessage(chatId, prompt, kb([[{ text: BTN_BACK }]]));
+      return true;
+    }
+    if (type === 'apaypdel') {
+      if (needPerm('payment')) { await answer({ text: NO_PERM_TEXT }); return true; }
+      const idx = Number(id);
+      if (!Number.isInteger(idx) || idx < 0) {
+        await answer();
+        await bot.sendMessage(
+          chatId,
+          `🗑 Paketni o'chirish\n\n${ttsPackLines()}\n\nO'chirmoqchi bo'lgan paketni bosing.`,
+          {
+            reply_markup: {
+              inline_keyboard: ttsPacks.map((p, i) => [
+                { text: `🗑 ${i + 1}. ${p.chars} belgi — ${fmtSom(p.price)} so'm`, callback_data: `apaypdel:${i}` },
+              ]),
+            },
+          }
+        );
+        return true;
+      }
+      if (ttsPacks.length <= 1) { await answer({ text: 'Kamida bitta paket qolishi kerak.' }); return true; }
+      if (!ttsPacks[idx]) { await answer({ text: 'Paket topilmadi.' }); return true; }
+      const rem = ttsPacks.splice(idx, 1)[0];
+      ttsPick.clear();
+      saveData();
+      await answer({ text: 'Paket o\'chirildi.' });
+      await bot
+        .editMessageText(`🗑 Paket o'chirildi: ${rem.chars} belgi — ${fmtSom(rem.price)} so'm`, {
+          chat_id: chatId,
+          message_id: msg.message_id,
+          reply_markup: { inline_keyboard: [] },
+        })
+        .catch(() => {});
+      await showPaySettings(chatId, `🗑 Paket o'chirildi: ${rem.chars} belgi — ${fmtSom(rem.price)} so'm`);
       return true;
     }
     if (type === 'ttpok' || type === 'ttprej') {
@@ -4751,7 +4800,7 @@ async function sendTtsLimitNotice(chatId, len) {
       ? `Sizda sotib olingan ${extra} belgi qolgan, lekin bu yetarli emas.\n`
       : '') +
     `\nLimitni oshirish uchun paket sotib oling:\n` +
-    `📦 ${ttsPackChars} belgi — ${fmtSom(ttsPackPrice)} so'm\n\n` +
+    ttsPackLines() + `\n\n` +
     `Sotib olish uchun quyidagi «🛒 Sotib olish» tugmasini bosing.`;
   await bot.sendMessage(chatId, text, {
     reply_markup: { inline_keyboard: [[{ text: '🛒 Sotib olish', callback_data: 'ttsbuy:0' }]] },
@@ -4764,16 +4813,18 @@ async function sendTtsPackMenu(chatId) {
     `🛒 Paket sotib olish\n\n` +
     `ℹ️ Har bir matnga ${TTS_FREE_CHARS} belgi bepul — bu limit tugamaydi.\n` +
     `Agar bitta matn ${TTS_FREE_CHARS} belgidan oshsa, ortiqcha belgilar paketdan ayriladi.\n\n` +
-    `📦 Paket: ${ttsPackChars} belgi\n` +
-    `💵 Narx: ${fmtSom(ttsPackPrice)} so'm\n` +
-    (extra > 0 ? `📊 Sizda qolgan paket limiti: ${extra} belgi\n` : '') +
-    `\nSotib olish uchun «✅ Sotib olish» tugmasini bosing.`;
-  await bot.sendMessage(chatId, text, {
-    reply_markup: { inline_keyboard: [[{ text: '✅ Sotib olish', callback_data: 'ttsbuy:0' }]] },
-  });
+    `📦 Paketlar:\n${ttsPackLines()}\n` +
+    (extra > 0 ? `\n📊 Sizda qolgan paket limiti: ${extra} belgi\n` : '') +
+    `\nSotib olish uchun paket raqamini bosing:`;
+  const btns = ttsPacks.map((p, i) => ({ text: `${i + 1}`, callback_data: `ttsbuy:${i}` }));
+  const rows = [];
+  for (let i = 0; i < btns.length; i += 5) rows.push(btns.slice(i, i + 5));
+  await bot.sendMessage(chatId, text, { reply_markup: { inline_keyboard: rows } });
 }
 
-async function sendTtsPayInfo(chatId) {
+async function sendTtsPayInfo(chatId, idx) {
+  const pack = ttsPackAt(idx);
+  ttsPick.set(Number(chatId), pack.idx);
   if (!paymentCard) {
     await bot
       .sendMessage(chatId, '⚠️ To\'lov kartasi hali qo\'shilmagan. Birozdan keyin qayta urinib ko\'ring yoki admin bilan bog\'laning.', mainKeyboardFor(chatId))
@@ -4785,9 +4836,9 @@ async function sendTtsPayInfo(chatId) {
       chatId,
       `💳 To'lov uchun karta\n\n` +
         `Karta raqami: <b>${escHtml(paymentCard)}</b>\n` +
-        `Summa: <b>${escHtml(fmtSom(ttsPackPrice))} so'm</b>\n` +
-        `Nima uchun: Limitni oshirish — ${ttsPackChars} belgi\n\n` +
-        `1. Yuqoridagi kartaga ${fmtSom(ttsPackPrice)} so'm o'tkazing.\n` +
+        `Summa: <b>${escHtml(fmtSom(pack.price))} so'm</b>\n` +
+        `Nima uchun: Limitni oshirish — ${pack.chars} belgi\n\n` +
+        `1. Yuqoridagi kartaga ${fmtSom(pack.price)} so'm o'tkazing.\n` +
         `2. Chekni rasmga oling.\n` +
         `3. Rasmni shu chatga yuboring va ostiga «chek» deb yozing.\n\n` +
         `Admin chekni tekshirib, limitni ochib beradi.`,
@@ -4821,7 +4872,9 @@ async function handleReceiptMedia(msg, chatId) {
   const doc = msg.document && /^image\//i.test(msg.document.mime_type || '') ? msg.document.file_id : null;
   if (!photo && !doc) return false;
   const uid = Number(chatId);
-  const w = { t: Date.now(), uid, chars: ttsPackChars, price: ttsPackPrice, status: 'pending' };
+  const pack = ttsPackAt(ttsPick.get(uid) ?? 0);
+  ttsPick.delete(uid);
+  const w = { t: Date.now(), uid, chars: pack.chars, price: pack.price, status: 'pending' };
   if (!ttsPurchases.some((x) => x.t === w.t && Number(x.uid) === uid)) ttsPurchases.push(w);
   if (ttsPurchases.length > 5000) ttsPurchases.splice(0, ttsPurchases.length - 5000);
   scheduleSave();
@@ -5573,12 +5626,14 @@ async function handleCallback(q) {
   // --- TTS limitini sotib olish ---
   if (type === 'ttsbuy') {
     await answer();
+    const pack = ttsPackAt(id);
+    ttsPick.set(Number(chatId), pack.idx);
     const bu = users.get(Number(chatId));
     notifyPaymentAdmins(
       `🛒 Paket sotib olishga kirdi\n\n` +
         `👤 Kimdan: ${bu ? userLabel(bu) : 'Nomsiz'}\n` +
         `🆔 ID: ${chatId}\n` +
-        `📦 Paket: ${ttsPackChars} belgi — ${fmtSom(ttsPackPrice)} so'm\n` +
+        `📦 Paket: ${pack.chars} belgi — ${fmtSom(pack.price)} so'm\n` +
         `🕒 Vaqt: ${fmtUz(Date.now())}\n\n` +
         `Chek kelishi bilan yana xabar boradi.`
     ).catch(() => {});
@@ -5586,7 +5641,7 @@ async function handleCallback(q) {
       `💳 Limitni oshirish\n\n` +
       `ℹ️ Har bir matnga ${TTS_FREE_CHARS} belgi bepul — bu limit tugamaydi.\n` +
       `Bitta matn ${TTS_FREE_CHARS} belgidan oshsa, ortiqcha belgilar paketdan ayriladi.\n\n` +
-      `1. 📦 ${ttsPackChars} belgi — ${fmtSom(ttsPackPrice)} so'm\n\n` +
+      `1. 📦 ${pack.chars} belgi — ${fmtSom(pack.price)} so'm\n\n` +
       (paymentCard
         ? `Sotib olish uchun «✅ Sotib olaman» tugmasini bosing. Karta raqami va chek yuborish tartibi chiqadi.`
         : `⚠️ To'lov kartasi hali qo'shilmagan. Admin karta qo'shgach sotib olish mumkin.`);
@@ -5594,7 +5649,7 @@ async function handleCallback(q) {
       reply_markup: {
         inline_keyboard: paymentCard
           ? [
-              [{ text: '✅ Sotib olaman', callback_data: 'ttsbuypay:0' }],
+              [{ text: '✅ Sotib olaman', callback_data: `ttsbuypay:${pack.idx}` }],
               [{ text: '❌ Bekor qilish', callback_data: 'ttsbuyx:0' }],
             ]
           : [[{ text: '❌ Yopish', callback_data: 'ttsbuyx:0' }]],
@@ -5604,6 +5659,7 @@ async function handleCallback(q) {
   }
   if (type === 'ttsbuyx') {
     await answer();
+    ttsPick.delete(Number(chatId));
     await bot.editMessageText('❌ Sotib olish bekor qilindi.', {
       chat_id: chatId,
       message_id: msg.message_id,
@@ -5616,7 +5672,7 @@ async function handleCallback(q) {
       chat_id: chatId,
       message_id: msg.message_id,
     }).catch(() => {});
-    await sendTtsPayInfo(chatId);
+    await sendTtsPayInfo(chatId, id);
     return;
   }
 
