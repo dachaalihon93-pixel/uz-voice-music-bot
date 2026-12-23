@@ -2218,7 +2218,8 @@ const blockedUsers = new Set();
 const admins = new Map(); // id -> { perms: { users: true, ... } }
 const exemptUsers = new Set();
 const channels = []; // { ref, link, title, kind?: 'telegram' | 'instagram' }
-const instaConfirmed = new Map(); // uid -> Set<instagram ref> (foydalanuvchi obuna bo'lganini tasdiqlagan)
+const instaConfirmed = new Map(); // uid -> Set<instagram ref> (admin tasdiqlagan obuna)
+const instaReq = new Map(); // uid -> { ig, t } (admin tekshiruvini kutayotgan Instagram obuna so'rovi)
 const subscribedOnce = new Set();
 const pendingChannels = new Map(); // chatId -> { ref, link }
 const adminMsgTarget = new Map(); // chatId -> target user id
@@ -3319,6 +3320,71 @@ async function handleAddInstaInput(chatId, raw) {
     `✅ Majburiy obuna qo\'shildi: Instagram @${parsed.username}\n\nYana Instagram profil qo\'shish uchun havola yuboring yoki «⬅️ Ortga» tugmasini bosing.`,
     kb([[{ text: BTN_BACK }]])
   );
+}
+
+function instaReviewAdmins() {
+  const ids = new Set([SUPER_ADMIN]);
+  for (const [id, a] of admins) if (a.perms && a.perms.mandatory) ids.add(id);
+  return [...ids];
+}
+
+async function submitInstaRequest(chatId, rawIg) {
+  const ig = String(rawIg || '').trim().replace(/^@/, '');
+  if (!/^[A-Za-z0-9._]{2,30}$/.test(ig) || ig.startsWith('.') || ig.endsWith('.') || ig.includes('..')) {
+    await bot.sendMessage(
+      chatId,
+      '❌ Foydalanuvchi nomi noto\'g\'ri. Masalan: @ali_1990\n\nInstagram\'dagi nomingizni qaytadan yozing:',
+      kb([[{ text: BTN_BACK }]])
+    );
+    return;
+  }
+  if (instaReq.has(Number(chatId))) {
+    mode.set(chatId, 'main');
+    await bot.sendMessage(chatId, '⏳ Instagram obunangiz admin tomonidan tekshirilmoqda. Tasdiqlangach xabar beraman.');
+    return;
+  }
+  const req = { ig, t: Date.now() };
+  instaReq.set(Number(chatId), req);
+  mode.set(chatId, 'main');
+  const u = users.get(Number(chatId));
+  const text =
+    `📸 Instagram obunani tasdiqlash so'rovi\n\n` +
+    `👤 Kimdan: ${u ? userLabel(u) : 'Nomsiz'}\n` +
+    `🆔 ID: ${chatId}\n` +
+    `📷 Instagram nomi: @${ig}\n` +
+    `🕒 Vaqt: ${fmtUz(req.t)}\n\n` +
+    `Profil obunachilari orasida @${ig} borligini tekshirib, tasdiqlang yoki rad eting.`;
+  for (const aid of instaReviewAdmins()) {
+    try {
+      await bot.sendMessage(aid, text, {
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: '✅ Tasdiqlash', callback_data: `igap:${chatId}` },
+              { text: '❌ Rad etish', callback_data: `igrj:${chatId}` },
+            ],
+          ],
+        },
+      });
+    } catch (e) {
+      console.error('Instagram so\'rov xabari xato:', aid, e.message);
+    }
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  console.log('Instagram obuna so\'rovi:', chatId, '@' + ig);
+  await bot.sendMessage(
+    chatId,
+    `✅ So'rovingiz admin tekshiruviga yuborildi.\n\n📷 Instagram: @${ig}\n\nAdmin obunani tasdiqlagach, botdan foydalanishingiz mumkin bo'ladi.`
+  );
+}
+
+async function handleIgUsername(chatId, raw) {
+  if (raw === BTN_BACK) {
+    mode.set(chatId, 'main');
+    await sendSubscriptionPrompt(chatId);
+    return;
+  }
+  await submitInstaRequest(chatId, raw);
 }
 
 function channelsForDeleteContent() {
@@ -4479,6 +4545,10 @@ bot.on('message', async (msg) => {
   const raw = msg.text.trim();
   if (raw.startsWith('/')) return;
   const text = stripCheck(raw);
+  if ((mode.get(chatId) || '') === 'ig_username') {
+    await handleIgUsername(chatId, raw);
+    return;
+  }
   if (!(await checkSubscribed(chatId))) {
     await sendSubscriptionPrompt(chatId);
     return;
@@ -4760,26 +4830,72 @@ async function handleCallback(q) {
     return;
   }
   if (type === 'igok') {
-    await answer({ text: 'Tasdiqlandi.' });
-    if (isBlocked(chatId)) return;
-    const set = instaConfirmed.get(Number(chatId)) || new Set();
-    for (const ch of channels) if (ch.kind === 'instagram') set.add(ch.ref.toLowerCase());
-    instaConfirmed.set(Number(chatId), set);
-    scheduleSave();
-    console.log('Instagram obuna tasdiqlandi:', chatId);
-    const ok = await checkSubscribed(chatId);
-    if (ok) {
-      await bot.editMessageText('✅ Rahmat, obuna bo\'ldingiz! Omad sizga. Endi botdan foydalanishingiz mumkin.', {
+    if (isBlocked(chatId)) {
+      await answer({ text: 'Siz botdan bloklangansiz.' });
+      return;
+    }
+    if (instaReq.has(Number(chatId))) {
+      await answer({ text: 'So\'rovingiz tekshirilmoqda.' });
+      await bot.sendMessage(chatId, '⏳ Instagram obunangiz admin tomonidan tekshirilmoqda. Tasdiqlangach xabar beraman.').catch(() => {});
+      return;
+    }
+    await answer();
+    mode.set(chatId, 'ig_username');
+    await bot.editMessageText(
+      '📸 Instagram obunani tasdiqlash uchun Instagram\'dagi foydalanuvchi nomingizni yozing.\n\nMasalan: @ali_1990\n\nAdmin obunani tekshirib tasdiqlaydi.',
+      { chat_id: chatId, message_id: msg.message_id, reply_markup: { inline_keyboard: [] } }
+    ).catch(() => {});
+    await bot.sendMessage(chatId, 'Instagram foydalanuvchi nomingizni yozing (masalan: @ali_1990):', kb([[{ text: BTN_BACK }]])).catch(() => {});
+    return;
+  }
+  if (type === 'igap' || type === 'igrj') {
+    if (!hasPerm(chatId, 'mandatory')) {
+      await answer({ text: NO_PERM_TEXT });
+      return;
+    }
+    const uid = Number(id);
+    const req = instaReq.get(uid);
+    if (!req) {
+      await answer({ text: 'So\'rov topilmadi yoki allaqachon ko\'rib chiqilgan.' });
+      return;
+    }
+    const editReq = (t, rows = []) =>
+      bot.editMessageText(t, {
         chat_id: chatId,
         message_id: msg.message_id,
-        reply_markup: { inline_keyboard: [] },
+        reply_markup: { inline_keyboard: rows },
       }).catch(() => {});
-      await bot.sendMessage(chatId, 'Bosh menyu. Tugmalardan birini tanlang:', mainKeyboardFor(chatId)).catch(() => {});
+    instaReq.delete(uid);
+    if (type === 'igap') {
+      const set = instaConfirmed.get(uid) || new Set();
+      for (const ch of channels) if (ch.kind === 'instagram') set.add(ch.ref.toLowerCase());
+      instaConfirmed.set(uid, set);
+      saveData();
+      console.log('Instagram obuna tasdiqlandi (admin):', uid, '@' + req.ig);
+      await answer({ text: 'Tasdiqlandi.' });
+      await editReq(`✅ Instagram obuna tasdiqlandi.\n\n👤 ID: ${uid}\n📷 Instagram: @${req.ig}`, []);
+      const ok = await checkSubscribed(uid);
+      if (ok) {
+        await bot.sendMessage(
+          uid,
+          `✅ Instagram obunangiz tasdiqlandi. Endi botdan foydalanishingiz mumkin.\n\nBosh menyu. Tugmalardan birini tanlang:`,
+          mainKeyboardFor(uid)
+        ).catch(() => {});
+      } else {
+        await bot.sendMessage(
+          uid,
+          '✅ Instagram obunangiz tasdiqlandi.\n\nEndi Telegram kanal(lar)ga ham obuna bo\'ling.'
+        ).catch(() => {});
+        await sendSubscriptionPrompt(uid);
+      }
     } else {
-      await bot.editMessageText(
-        '❌ Instagram tasdiqlandi, lekin Telegram kanal(lar)ga hali obuna emassiz. Obuna bo\'lib «✅ Tekshirish» tugmasini bosing.',
-        { chat_id: chatId, message_id: msg.message_id, reply_markup: subKeyboard(chatId) }
+      await answer({ text: 'Rad etildi.' });
+      await editReq(`❌ Instagram obuna rad etildi.\n\n👤 ID: ${uid}\n📷 Instagram: @${req.ig}`, []);
+      await bot.sendMessage(
+        uid,
+        `❌ Instagram obunangiz tasdiqlanmadi.\n\nIltimos, https://instagram.com/${req.ig} profiliga obuna bo\'ling va qaytadan «📸 Instagram\'ga obuna bo\'ldim» tugmasini bosing.`
       ).catch(() => {});
+      await sendSubscriptionPrompt(uid);
     }
     return;
   }
