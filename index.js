@@ -2501,6 +2501,7 @@ const BTN_PERMS = '🛡 Admin ruxsatlari';
 const BTN_MSG = '✉️ Xabar yozish';
 const BTN_BCAST = '📢 Barchaga e\'lon';
 const BTN_MAND = '📌 Majburiy obunalar';
+const BTN_PAYCARD = '💳 To\'lov kartasi';
 const BTN_ADDCH = '➕ Majburiy obunalarni qo\'shish';
 const BTN_DELCH = '🗑 Majburiy obunalarni o\'chirish';
 const USERS_PAGE = 10;
@@ -2522,6 +2523,7 @@ const exemptUsers = new Set();
 const channels = []; // { ref, link, title }
 const subscribedOnce = new Set();
 const pendingChannels = new Map(); // chatId -> { ref, link }
+let paymentCard = ''; // To'lov uchun karta raqami (admin panelda kiritiladi)
 const adminMsgTarget = new Map(); // chatId -> target user id
 const leftUsers = new Set(); // botni bloklagan yoki tark etgan foydalanuvchilar
 const events = []; // { t, id, type: 'in' | 'out', reason }
@@ -2709,6 +2711,7 @@ function applyData(d) {
   }
   for (const id of d.subscribedOnce || []) subscribedOnce.add(Number(id));
   for (const id of d.left || []) leftUsers.add(Number(id));
+  if (typeof d.paymentCard === 'string') paymentCard = d.paymentCard;
   for (const e of d.events || []) addEvent(e);
   for (const [k, arr] of Object.entries(d.texts || {})) {
     for (const h of arr || []) addHistory(k, h);
@@ -2786,6 +2789,7 @@ function dataObject() {
     channels,
     subscribedOnce: [...subscribedOnce],
     left: [...leftUsers],
+    paymentCard,
     events,
     texts: Object.fromEntries(history),
     usage: Object.fromEntries(usage),
@@ -3167,7 +3171,7 @@ function settingsKeyboardFor(chatId) {
   return kb(rows);
 }
 
-ADMIN_BUTTONS.push(BTN_USERS, BTN_STATS, BTN_USAGE, BTN_PERMS, BTN_MSG, BTN_BCAST, BTN_MAND);
+ADMIN_BUTTONS.push(BTN_USERS, BTN_STATS, BTN_USAGE, BTN_PERMS, BTN_MSG, BTN_BCAST, BTN_MAND, BTN_PAYCARD);
 
 function adminKeyboardFor(chatId) {
   const rows = [];
@@ -3180,6 +3184,7 @@ function adminKeyboardFor(chatId) {
   if (hasPerm(chatId, 'broadcast')) comm.push({ text: BTN_BCAST });
   if (comm.length) rows.push(comm);
   if (hasPerm(chatId, 'mandatory')) rows.push([{ text: BTN_MAND }]);
+  rows.push([{ text: BTN_PAYCARD }]);
   rows.push([{ text: BTN_BACK }]);
   return kb(rows);
 }
@@ -4079,9 +4084,16 @@ async function sendFeedbackToAdmins(msg, chatId, kind) {
   }
 }
 
+function normalizePayCard(raw) {
+  const s = String(raw || '').trim();
+  const digits = s.replace(/\D/g, '');
+  if (digits.length !== 16) return '';
+  return digits.replace(/(.{4})/g, '$1 ').trim();
+}
+
 async function handleAdminInput(msg, chatId, raw, text) {
   let curMode = mode.get(chatId) || 'main';
-  if (!['admin', 'admin_mand', 'admin_addch', 'admin_msg', 'admin_bcast'].includes(curMode)) {
+  if (!['admin', 'admin_mand', 'admin_addch', 'admin_msg', 'admin_bcast', 'admin_card'].includes(curMode)) {
     if (raw === BTN_ADMIN && isAdmin(chatId)) {
       await showAdminPanel(chatId);
       return true;
@@ -4149,8 +4161,36 @@ async function handleAdminInput(msg, chatId, raw, text) {
         await showMandatoryPanel(chatId);
         return true;
       }
+      if (raw === BTN_PAYCARD) {
+        mode.set(chatId, 'admin_card');
+        await bot.sendMessage(
+          chatId,
+          `💳 To'lov kartasi\n\nHozirgi karta: ${paymentCard || "yo'q"}\n\nYangi karta raqamini yozing va yuboring.\nNamuna: 8600 1234 5678 9012`,
+          kb([[{ text: BTN_BACK }]])
+        );
+        return true;
+      }
       if (raw === BTN_BACK) return true;
       await bot.sendMessage(chatId, 'Admin panel tugmalaridan birini tanlang.', adminKeyboardFor(chatId));
+      return true;
+    }
+    if (curMode === 'admin_card') {
+      if (raw === BTN_BACK) {
+        await showAdminPanel(chatId, 'Karta o\'zgartirilmadi.');
+        return true;
+      }
+      const card = normalizePayCard(raw);
+      if (!card) {
+        await bot.sendMessage(
+          chatId,
+          '❌ Karta raqami 16 xonali bo\'lishi kerak.\n\nNamuna: 8600 1234 5678 9012',
+          kb([[{ text: BTN_BACK }]])
+        );
+        return true;
+      }
+      paymentCard = card;
+      saveData();
+      await showAdminPanel(chatId, `✅ To'lov kartasi saqlandi:\n💳 ${paymentCard}`);
       return true;
     }
     if (curMode === 'admin_mand') {
@@ -4250,7 +4290,17 @@ async function handleAdminCallback(chatId, data, msg, answer) {
         const uid = Number(p.uid);
         ttsExtraChars.set(uid, (ttsExtraChars.get(uid) || 0) + p.chars);
         scheduleSave();
-        await edit(`✅ Tasdiqlandi.\n\n👤 Foydalanuvchi ID: ${p.uid}\n📦 +${p.chars} belgi qo'shildi.`);
+        if (msg.photo || msg.document) {
+          await bot
+            .editMessageCaption(`✅ Tasdiqlandi.\n\n👤 Foydalanuvchi ID: ${p.uid}\n📦 +${p.chars} belgi qo'shildi.`, {
+              chat_id: chatId,
+              message_id: msg.message_id,
+              reply_markup: { inline_keyboard: [] },
+            })
+            .catch(() => {});
+        } else {
+          await edit(`✅ Tasdiqlandi.\n\n👤 Foydalanuvchi ID: ${p.uid}\n📦 +${p.chars} belgi qo'shildi.`);
+        }
         await bot
           .sendMessage(
             p.uid,
@@ -4260,7 +4310,17 @@ async function handleAdminCallback(chatId, data, msg, answer) {
       } else {
         p.status = 'rejected';
         scheduleSave();
-        await edit(`❌ Rad etildi.\n\n👤 Foydalanuvchi ID: ${p.uid}`);
+        if (msg.photo || msg.document) {
+          await bot
+            .editMessageCaption(`❌ Rad etildi.\n\n👤 Foydalanuvchi ID: ${p.uid}`, {
+              chat_id: chatId,
+              message_id: msg.message_id,
+              reply_markup: { inline_keyboard: [] },
+            })
+            .catch(() => {});
+        } else {
+          await edit(`❌ Rad etildi.\n\n👤 Foydalanuvchi ID: ${p.uid}`);
+        }
         await bot
           .sendMessage(p.uid, `❌ Limit sotib olish so'rovingiz rad etildi.\n\nSavol bo'lsa, adminlarga murojaat qiling.`)
           .catch(() => {});
@@ -4628,46 +4688,80 @@ async function sendTtsLimitNotice(chatId, len) {
   });
 }
 
-async function submitTtsPurchase(chatId) {
+async function sendTtsPayInfo(chatId) {
+  if (!paymentCard) {
+    await bot
+      .sendMessage(chatId, '⚠️ To\'lov kartasi hali qo\'shilmagan. Birozdan keyin qayta urinib ko\'ring yoki admin bilan bog\'laning.', mainKeyboardFor(chatId))
+      .catch(() => {});
+    return;
+  }
+  await bot
+    .sendMessage(
+      chatId,
+      `💳 To'lov uchun karta\n\n` +
+        `Karta raqami: <b>${escHtml(paymentCard)}</b>\n` +
+        `Summa: <b>${escHtml(fmtSom(TTS_PACK_PRICE))} so'm</b>\n` +
+        `Nima uchun: Limitni oshirish — ${TTS_PACK_CHARS} belgi\n\n` +
+        `1. Yuqoridagi kartaga ${fmtSom(TTS_PACK_PRICE)} so'm o'tkazing.\n` +
+        `2. Chekni rasmga oling.\n` +
+        `3. Rasmni shu chatga yuboring va ostiga «chek» deb yozing.\n\n` +
+        `Admin chekni tekshirib, limitni ochib beradi.`,
+      { parse_mode: 'HTML', reply_markup: mainKeyboardFor(chatId).reply_markup }
+    )
+    .catch(() => {});
+}
+
+function isReceiptCaption(cap) {
+  return /(^|\s)\/?chek\b/i.test(String(cap || '').trim());
+}
+
+// Foydalanuvchi chek rasmini «chek» yozuvi bilan yuborganda adminlarga yetkazamiz
+async function handleReceiptMedia(msg, chatId) {
+  const cap = msg.caption || '';
+  if (!isReceiptCaption(cap)) return false;
+  const photo = Array.isArray(msg.photo) && msg.photo.length ? msg.photo[msg.photo.length - 1].file_id : null;
+  const doc = msg.document && /^image\//i.test(msg.document.mime_type || '') ? msg.document.file_id : null;
+  if (!photo && !doc) return false;
   const uid = Number(chatId);
   const w = { t: Date.now(), uid, chars: TTS_PACK_CHARS, price: TTS_PACK_PRICE, status: 'pending' };
   if (!ttsPurchases.some((x) => x.t === w.t && Number(x.uid) === uid)) ttsPurchases.push(w);
   if (ttsPurchases.length > 5000) ttsPurchases.splice(0, ttsPurchases.length - 5000);
   scheduleSave();
   const u = users.get(uid);
-  const header =
-    `🛒 Yangi limit sotib olish so'rovi\n\n` +
+  const caption =
+    `💳 To'lov cheki\n\n` +
     `👤 Kimdan: ${u ? userLabel(u) : 'Nomsiz'}\n` +
     `🆔 ID: ${chatId}\n` +
-    `📦 Paket: ${TTS_PACK_CHARS} belgi\n` +
-    `💵 Narx: ${fmtSom(TTS_PACK_PRICE)} so'm\n` +
+    `📦 Nima uchun: Limitni oshirish — ${TTS_PACK_CHARS} belgi\n` +
+    `💵 Summa: ${fmtSom(TTS_PACK_PRICE)} so'm\n` +
     `🕒 Vaqt: ${fmtUz(w.t)}`;
+  const markup = {
+    reply_markup: {
+      inline_keyboard: [[
+        { text: '✅ Tasdiqlash', callback_data: `ttpok:${w.t}` },
+        { text: '❌ Rad etish', callback_data: `ttprej:${w.t}` },
+      ]],
+    },
+  };
   const adminIds = new Set([SUPER_ADMIN, ...admins.keys()]);
   for (const aid of adminIds) {
+    if (Number(aid) === uid) continue;
     try {
-      await bot.sendMessage(aid, header, {
-        reply_markup: {
-          inline_keyboard: [[
-            { text: '✅ Tasdiqlash', callback_data: `ttpok:${w.t}` },
-            { text: '❌ Rad etish', callback_data: `ttprej:${w.t}` },
-          ]],
-        },
-      });
+      if (photo) await bot.sendPhoto(aid, photo, { caption, ...markup });
+      else await bot.sendDocument(aid, doc, { caption, ...markup });
     } catch (e) {
-      console.error('Limit so\'rovi yuborish xato:', aid, e.message);
+      console.error('Chek yuborish xato:', aid, e.message);
     }
     await new Promise((r) => setTimeout(r, 40));
   }
   await bot
     .sendMessage(
       chatId,
-      `✅ So'rovingiz adminlarga yuborildi.\n\n` +
-        `📦 Paket: ${TTS_PACK_CHARS} belgi\n` +
-        `💵 Narx: ${fmtSom(TTS_PACK_PRICE)} so'm\n\n` +
-        `Admin to'lovni tekshirib, limitni ochib beradi.`,
+      `✅ Chekingiz adminlarga yuborildi.\n\n📦 Paket: ${TTS_PACK_CHARS} belgi\n💵 Narx: ${fmtSom(TTS_PACK_PRICE)} so'm\n\nAdmin to'lovni tekshirib, limitni ochib beradi.`,
       mainKeyboardFor(chatId)
     )
     .catch(() => {});
+  return true;
 }
 
 async function generateAndSendTts(chatId, raw, over) {
@@ -4681,13 +4775,17 @@ async function generateAndSendTts(chatId, raw, over) {
       s: { speed: stNow.speed, gender: stNow.gender, character: stNow.character },
     });
     addUsage(chatId, 'tts', raw);
+    const usedChars = ttsCharCount(raw);
+    const extraBefore = ttsExtraChars.get(Number(chatId)) || 0;
+    const leftChars = Math.max(0, TTS_FREE_CHARS + extraBefore - usedChars);
     chargeTtsExtra(chatId, over);
     scheduleSave();
     await bot.deleteMessage(chatId, wait.message_id).catch(() => {});
+    const ttsStats = `🎤 Ishlatilgan limit: ${usedChars} belgi\n📦 Qolgan limit: ${leftChars} belgi`;
     await bot.sendVoice(
       chatId,
       audio,
-      { caption: withPromo('', 'ovoz'), parse_mode: 'HTML', filename: 'ovoz.ogg' },
+      { caption: withPromo(ttsStats, 'ovoz'), parse_mode: 'HTML', filename: 'ovoz.ogg' },
       { contentType: 'audio/ogg', reply_markup: mainKeyboardFor(chatId).reply_markup }
     );
     await bot.sendMessage(
@@ -4976,6 +5074,7 @@ bot.on('message', async (msg) => {
   }
   if (!msg.text) {
     if (await handleCloneMedia(msg, chatId)) return;
+    if (await handleReceiptMedia(msg, chatId)) return;
     if (await handleTtsMedia(msg, chatId)) return;
     await handlePdfMedia(msg, chatId);
     return;
@@ -5366,20 +5465,22 @@ async function handleCallback(q) {
   // --- TTS limitini sotib olish ---
   if (type === 'ttsbuy') {
     await answer();
-    await bot.sendMessage(
-      chatId,
+    const buyText =
       `💳 Limitni oshirish\n\n` +
-        `1. 📦 ${TTS_PACK_CHARS} belgi — ${fmtSom(TTS_PACK_PRICE)} so'm\n\n` +
-        `Sotib olish uchun «✅ Sotib olaman» tugmasini bosing. Admin to'lovni tekshirib, limitni ochib beradi.`,
-      {
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: '✅ Sotib olaman', callback_data: 'ttsbuypay:0' }],
-            [{ text: '❌ Bekor qilish', callback_data: 'ttsbuyx:0' }],
-          ],
-        },
-      }
-    );
+      `1. 📦 ${TTS_PACK_CHARS} belgi — ${fmtSom(TTS_PACK_PRICE)} so'm\n\n` +
+      (paymentCard
+        ? `Sotib olish uchun «✅ Sotib olaman» tugmasini bosing. Karta raqami va chek yuborish tartibi chiqadi.`
+        : `⚠️ To'lov kartasi hali qo'shilmagan. Admin karta qo'shgach sotib olish mumkin.`);
+    await bot.sendMessage(chatId, buyText, {
+      reply_markup: {
+        inline_keyboard: paymentCard
+          ? [
+              [{ text: '✅ Sotib olaman', callback_data: 'ttsbuypay:0' }],
+              [{ text: '❌ Bekor qilish', callback_data: 'ttsbuyx:0' }],
+            ]
+          : [[{ text: '❌ Yopish', callback_data: 'ttsbuyx:0' }]],
+      },
+    });
     return;
   }
   if (type === 'ttsbuyx') {
@@ -5392,11 +5493,11 @@ async function handleCallback(q) {
   }
   if (type === 'ttsbuypay') {
     await answer();
-    await bot.editMessageText('⏳ So\'rov yuborilmoqda...', {
+    await bot.editMessageText('⏳ To\'lov ma\'lumotlari yuborilmoqda...', {
       chat_id: chatId,
       message_id: msg.message_id,
     }).catch(() => {});
-    await submitTtsPurchase(chatId);
+    await sendTtsPayInfo(chatId);
     return;
   }
 
