@@ -1996,7 +1996,8 @@ function runYtDlpWithClient(url, destPattern, client, timeoutMs) {
   let child;
   const promise = new Promise((resolve) => {
     child = execFile(YTDLP, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err) resolve({ ok: false, err: `${stderr || ''} ${stdout || ''} ${err.message || ''}`.trim().slice(-300) });
+      if (err)         const errText = `${String(stderr || '').trim()} ${err.code === 'ENOENT' ? 'ENOENT' : ''} ${!stderr ? String(err.message || '') : ''}`.trim();
+        resolve({ ok: false, err: errText.slice(-300) });
       else resolve({ ok: true });
     });
   });
@@ -5965,7 +5966,7 @@ async function ytStartupProbe() {
         const t = Date.now();
         const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-'));
         try {
-          const r = await runYtDlpWithClient(url, path.join(tmp, 'audio.%(ext)s'), c, 10000);
+          const r = await runYtDlpWithClient(url, path.join(tmp, 'audio.%(ext)s'), c, 30000);
           const f = r.ok ? findAudioFile(tmp) : null;
           return { c, ok: Boolean(f), ms: Date.now() - t, err: String(r.err || '').replace(/\s+/g, ' ').slice(-80) };
         } finally {
