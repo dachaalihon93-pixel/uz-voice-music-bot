@@ -2770,6 +2770,7 @@ function applyData(d) {
       chars: Number(p.chars) || 1000,
       price: Number(p.price) || 12000,
       status: p.status || 'pending',
+      method: p.method === 'balance' ? 'balance' : 'card',
     });
   }
   if (ttsPurchases.length > 5000) ttsPurchases.splice(0, ttsPurchases.length - 5000);
@@ -3130,8 +3131,17 @@ function withdrawnTotal(uid) {
   return n;
 }
 
+function balanceSpent(uid) {
+  uid = Number(uid);
+  let n = 0;
+  for (const p of ttsPurchases) {
+    if (Number(p.uid) === uid && p.status === 'approved' && p.method === 'balance') n += Number(p.price) || 0;
+  }
+  return n;
+}
+
 function availableBalance(uid) {
-  return Math.max(0, referralStats(uid).balance - withdrawnTotal(uid));
+  return Math.max(0, referralStats(uid).balance - withdrawnTotal(uid) - balanceSpent(uid));
 }
 
 // Foydalanuvchi botni bloklaganini xato orqali aniqlaymiz (403 Forbidden)
@@ -3884,7 +3894,8 @@ async function showAccount(chatId) {
   wdPending.delete(chatId);
   const st = referralStats(chatId);
   const withdrawn = withdrawnTotal(chatId);
-  const balance = Math.max(0, st.balance - withdrawn);
+  const spent = balanceSpent(chatId);
+  const balance = availableBalance(chatId);
   const text =
     `💰 Mening hisobim\n\n` +
     `👥 Taklif qilgan do'stlarim: ${st.total} ta\n` +
@@ -3893,6 +3904,8 @@ async function showAccount(chatId) {
     (st.gone ? `🚫 Botni o'chirib tashlaganlar: ${st.gone} ta (hisoblanmaydi)\n` : '') +
     `\n💵 Hisobim: ${fmtSom(balance)} so'm\n` +
     (withdrawn ? `💸 Yechib olingan: ${fmtSom(withdrawn)} so'm\n` : '') +
+    (spent ? `📦 Paketlarga sarflangan: ${fmtSom(spent)} so'm\n` : '') +
+    `Pulni yechib olish yoki «🛒 Paket sotib olish» bo'limida paketga almashtirish mumkin.\n` +
     `Har bir faol do'st uchun ${fmtSom(REF_REWARD)} so'm beriladi.`;
   await bot.sendMessage(chatId, text, {
     reply_markup: {
@@ -4874,7 +4887,7 @@ async function handleReceiptMedia(msg, chatId) {
   const uid = Number(chatId);
   const pack = ttsPackAt(ttsPick.get(uid) ?? 0);
   ttsPick.delete(uid);
-  const w = { t: Date.now(), uid, chars: pack.chars, price: pack.price, status: 'pending' };
+  const w = { t: Date.now(), uid, chars: pack.chars, price: pack.price, status: 'pending', method: 'card' };
   if (!ttsPurchases.some((x) => x.t === w.t && Number(x.uid) === uid)) ttsPurchases.push(w);
   if (ttsPurchases.length > 5000) ttsPurchases.splice(0, ttsPurchases.length - 5000);
   scheduleSave();
@@ -5637,24 +5650,65 @@ async function handleCallback(q) {
         `🕒 Vaqt: ${fmtUz(Date.now())}\n\n` +
         `Chek kelishi bilan yana xabar boradi.`
     ).catch(() => {});
+    const avail = availableBalance(Number(chatId));
+    const canBal = avail >= pack.price;
     const buyText =
       `💳 Limitni oshirish\n\n` +
       `ℹ️ Har bir matnga ${TTS_FREE_CHARS} belgi bepul — bu limit tugamaydi.\n` +
       `Bitta matn ${TTS_FREE_CHARS} belgidan oshsa, ortiqcha belgilar paketdan ayriladi.\n\n` +
-      `1. 📦 ${pack.chars} belgi — ${fmtSom(pack.price)} so'm\n\n` +
+      `📦 Paket: ${pack.chars} belgi — ${fmtSom(pack.price)} so'm\n` +
+      `💵 Referal balansingiz: ${fmtSom(avail)} so'm\n\n` +
       (paymentCard
-        ? `Sotib olish uchun «✅ Sotib olaman» tugmasini bosing. Karta raqami va chek yuborish tartibi chiqadi.`
-        : `⚠️ To'lov kartasi hali qo'shilmagan. Admin karta qo'shgach sotib olish mumkin.`);
-    await bot.sendMessage(chatId, buyText, {
-      reply_markup: {
-        inline_keyboard: paymentCard
-          ? [
-              [{ text: '✅ Sotib olaman', callback_data: `ttsbuypay:${pack.idx}` }],
-              [{ text: '❌ Bekor qilish', callback_data: 'ttsbuyx:0' }],
-            ]
-          : [[{ text: '❌ Yopish', callback_data: 'ttsbuyx:0' }]],
-      },
-    });
+        ? `Karta orqali: «✅ Sotib olaman» tugmasini bosing.\n` +
+          `Referal balansdan: «💵 Balansdan sotib olish» tugmasini bosing.\n`
+        : canBal
+          ? `To'lov kartasi hali qo'shilmagan, lekin referal balansingiz yetarli. «💵 Balansdan sotib olish» tugmasini bosing.\n`
+          : `⚠️ To'lov kartasi hali qo'shilmagan. Referal balansingiz ham yetarli emas.\n`);
+    const rows = [];
+    if (paymentCard) rows.push([{ text: '✅ Sotib olaman', callback_data: `ttsbuypay:${pack.idx}` }]);
+    if (canBal) rows.push([{ text: '💵 Balansdan sotib olish', callback_data: `ttsbal:${pack.idx}` }]);
+    rows.push([{ text: rows.length ? '❌ Bekor qilish' : '❌ Yopish', callback_data: 'ttsbuyx:0' }]);
+    await bot.sendMessage(chatId, buyText, { reply_markup: { inline_keyboard: rows } });
+    return;
+  }
+  if (type === 'ttsbal') {
+    const uid = Number(chatId);
+    const pack = ttsPackAt(id);
+    const avail = availableBalance(uid);
+    if (avail < pack.price) {
+      await answer({ text: `Balansingizda yetarli mablag' yo'q. Balans: ${fmtSom(avail)} so'm, paket narxi: ${fmtSom(pack.price)} so'm.` });
+      return;
+    }
+    await answer({ text: '✅ Sotib olindi.' });
+    const w = { t: Date.now(), uid, chars: pack.chars, price: pack.price, status: 'approved', method: 'balance' };
+    ttsPurchases.push(w);
+    if (ttsPurchases.length > 5000) ttsPurchases.splice(0, ttsPurchases.length - 5000);
+    ttsExtraChars.set(uid, (ttsExtraChars.get(uid) || 0) + pack.chars);
+    scheduleSave();
+    const left = ttsExtraChars.get(uid) || 0;
+    const balLeft = availableBalance(uid);
+    await bot
+      .editMessageText(
+        `✅ Paket referal balansidan sotib olindi.\n\n📦 +${pack.chars} belgi qo'shildi\n💵 To'lov: ${fmtSom(pack.price)} so'm (balansdan)\n📊 Qolgan paket limiti: ${left} belgi`,
+        { chat_id: chatId, message_id: msg.message_id, reply_markup: { inline_keyboard: [] } }
+      )
+      .catch(() => {});
+    const bu = users.get(uid);
+    notifyPaymentAdmins(
+      `💵 Balansdan paket sotib olindi\n\n` +
+        `👤 Kimdan: ${bu ? userLabel(bu) : 'Nomsiz'}\n` +
+        `🆔 ID: ${chatId}\n` +
+        `📦 Paket: ${pack.chars} belgi — ${fmtSom(pack.price)} so'm\n` +
+        `💵 Balansdan ayrildi: ${fmtSom(pack.price)} so'm\n` +
+        `📊 Qolgan balans: ${fmtSom(balLeft)} so'm\n` +
+        `🕒 Vaqt: ${fmtUz(w.t)}`
+    ).catch(() => {});
+    await bot
+      .sendMessage(
+        chatId,
+        `✅ Limit oshirildi!\n\n📦 +${pack.chars} belgi qo'shildi.\nEndi bir martada ${ttsLimitFor(uid)} belgigacha matn yuborishingiz mumkin.\n💵 Qolgan balans: ${fmtSom(balLeft)} so'm`
+      )
+      .catch(() => {});
     return;
   }
   if (type === 'ttsbuyx') {
