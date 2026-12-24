@@ -2075,6 +2075,7 @@ async function downloadYouTubeDirect(videoId, outDir, timeoutMs = 9000) {
   });
   if (!r.ok) throw new Error(`player ${r.status}`);
   const j = await r.json();
+  console.log('YT API player:', Date.now() - started + 'ms');
   const st = j && j.playabilityStatus && j.playabilityStatus.status;
   if (st && st !== 'OK') throw new Error(`player ${st}`);
   const all = [...((j.streamingData && j.streamingData.formats) || []), ...((j.streamingData && j.streamingData.adaptiveFormats) || [])];
@@ -2089,9 +2090,13 @@ async function downloadYouTubeDirect(videoId, outDir, timeoutMs = 9000) {
   const pick = audio[0];
   if (!pick) throw new Error('audio format yo\'q');
   const remain = Math.max(1500, timeoutMs - (Date.now() - started));
-  const rr = await fetch(pick.url, { signal: AbortSignal.timeout(remain) });
+  const tStream = Date.now();
+  console.log('YT API stream boshladi:', pick.itag, pick.mimeType, pick.contentLength);
+  const rr = await fetch(pick.url, { headers: { range: 'bytes=0-' }, signal: AbortSignal.timeout(remain) });
+  console.log('YT API stream javob:', rr.status, Date.now() - tStream + 'ms');
   if (!rr.ok) throw new Error(`stream ${rr.status}`);
   const buf = Buffer.from(await rr.arrayBuffer());
+  console.log('YT API stream tayyor:', buf.length, Date.now() - tStream + 'ms');
   if (buf.length < 1000) throw new Error('stream bo\'sh');
   const ext = /mp4/i.test(pick.mimeType || '') ? 'm4a' : 'webm';
   const file = path.join(outDir, `audio.${ext}`);
