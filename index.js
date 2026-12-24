@@ -2082,6 +2082,26 @@ const YT_DIRECT_CLIENTS = [
   },
 ];
 
+let ytDirectVisitor = null; // VISIONOS uchun visitorData (YouTube beradi)
+
+async function fetchYtVisitor(prof, timeoutMs) {
+  const r = await fetch('https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'user-agent': prof.ua,
+      'x-youtube-client-name': prof.headerName,
+      'x-youtube-client-version': prof.headerVersion,
+      'x-goog-api-format-version': '2',
+    },
+    body: JSON.stringify({ context: { client: { ...prof.client } } }),
+    signal: AbortSignal.timeout(Math.min(3000, timeoutMs)),
+  });
+  if (!r.ok) return null;
+  const j = await r.json();
+  return (j && j.responseContext && j.responseContext.visitorData) || null;
+}
+
 async function downloadYouTubeDirect(videoId, outDir, timeoutMs = 9000) {
   if (!/^[A-Za-z0-9_-]{11}$/.test(videoId || '')) throw new Error('video id xato');
   const started = Date.now();
@@ -2089,7 +2109,11 @@ async function downloadYouTubeDirect(videoId, outDir, timeoutMs = 9000) {
   const errors = [];
   for (const prof of YT_DIRECT_CLIENTS) {
     if (Date.now() - started > timeoutMs - 1200) break;
-    let visitor = null;
+    let visitor = ytDirectVisitor;
+    if (!visitor) {
+      visitor = await fetchYtVisitor(prof, Math.max(1000, timeoutMs - (Date.now() - started))).catch(() => null);
+      if (visitor) ytDirectVisitor = visitor;
+    }
     let pick = null;
     for (let attempt = 0; attempt < 2 && !pick; attempt++) {
       const remain = Math.max(1500, timeoutMs - (Date.now() - started));
@@ -2102,7 +2126,8 @@ async function downloadYouTubeDirect(videoId, outDir, timeoutMs = 9000) {
             'user-agent': prof.ua,
             'x-youtube-client-name': prof.headerName,
             'x-youtube-client-version': prof.headerVersion,
-            'x-origin': 'https://www.youtube.com',
+            'x-goog-api-format-version': '2',
+            origin: 'https://youtube.com',
             ...(visitor ? { 'x-goog-visitor-id': visitor } : {}),
           },
           body: JSON.stringify({
@@ -2110,6 +2135,7 @@ async function downloadYouTubeDirect(videoId, outDir, timeoutMs = 9000) {
             videoId,
             contentCheckOk: true,
             racyCheckOk: true,
+            playbackContext: { contentPlaybackContext: { html5Preference: 'HTML5_PREF_WANTS' } },
           }),
           signal: AbortSignal.timeout(Math.min(4500, remain)),
         });
@@ -2138,6 +2164,7 @@ async function downloadYouTubeDirect(videoId, outDir, timeoutMs = 9000) {
         const nextVisitor = j && j.responseContext && j.responseContext.visitorData;
         if (/LOGIN_REQUIRED|UNPLAYABLE|ERROR/.test(st) && nextVisitor && nextVisitor !== visitor) {
           visitor = nextVisitor;
+          ytDirectVisitor = nextVisitor;
           continue;
         }
         break;
