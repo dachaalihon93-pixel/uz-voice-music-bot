@@ -2043,6 +2043,63 @@ async function downloadYouTubeFast(videoUrl, outDir, timeoutMs = 9500) {
   return winner.file;
 }
 
+// Tezkor usul: YouTube Innertube player API (ANDROID_VR mijozi) orqali audio havolasini
+// to'g'ridan-to'g'ri olamiz. Render IP'sida youtube.com sahifasi 429 bloklangan bo'lsa ham,
+// bu API ishlaydi va tayyor audio 1-2 soniyada yuklanadi (yt-dlp va JS challenge kerak emas).
+const ANDROID_VR_CLIENT = {
+  clientName: 'ANDROID_VR',
+  clientVersion: '1.60.19',
+  deviceMake: 'Oculus',
+  deviceModel: 'Quest 3',
+  androidSdkVersion: 32,
+  osName: 'Android',
+  osVersion: '12',
+  hl: 'en',
+  gl: 'US',
+};
+
+async function downloadYouTubeDirect(videoId, outDir, timeoutMs = 9000) {
+  if (!/^[A-Za-z0-9_-]{11}$/.test(videoId || '')) throw new Error('video id xato');
+  const started = Date.now();
+  fs.mkdirSync(outDir, { recursive: true });
+  const r = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      context: { client: ANDROID_VR_CLIENT },
+      videoId,
+      contentCheckOk: true,
+      racyCheckOk: true,
+    }),
+    signal: AbortSignal.timeout(Math.min(5000, timeoutMs)),
+  });
+  if (!r.ok) throw new Error(`player ${r.status}`);
+  const j = await r.json();
+  const st = j && j.playabilityStatus && j.playabilityStatus.status;
+  if (st && st !== 'OK') throw new Error(`player ${st}`);
+  const all = [...((j.streamingData && j.streamingData.formats) || []), ...((j.streamingData && j.streamingData.adaptiveFormats) || [])];
+  const audio = all
+    .filter((f) => f && f.url && /^audio\//.test(f.mimeType || ''))
+    .sort((a, b) => {
+      const am = /mp4a/i.test(a.mimeType || '') ? 1 : 0;
+      const bm = /mp4a/i.test(b.mimeType || '') ? 1 : 0;
+      if (am !== bm) return bm - am;
+      return (b.bitrate || 0) - (a.bitrate || 0);
+    });
+  const pick = audio[0];
+  if (!pick) throw new Error('audio format yo\'q');
+  const remain = Math.max(1500, timeoutMs - (Date.now() - started));
+  const rr = await fetch(pick.url, { signal: AbortSignal.timeout(remain) });
+  if (!rr.ok) throw new Error(`stream ${rr.status}`);
+  const buf = Buffer.from(await rr.arrayBuffer());
+  if (buf.length < 1000) throw new Error('stream bo\'sh');
+  const ext = /mp4/i.test(pick.mimeType || '') ? 'm4a' : 'webm';
+  const file = path.join(outDir, `audio.${ext}`);
+  fs.writeFileSync(file, buf);
+  console.log('YouTube API yukladi:', videoId, ext, buf.length, `${Date.now() - started}ms`);
+  return file;
+}
+
 // SoundCloud'dan xuddi shu qo'shiqni topib yuklash (proxysiz, tez ishlaydi)
 async function downloadFromSoundCloud(title, outDir) {
   const scItems = await searchSoundCloud(cleanSongQuery(title) || title, 5).catch(() => []);
@@ -2427,6 +2484,7 @@ async function ensureAudio(item, exact = false, allowLong = false) {
         ? [downloadFromUrlDirect(item.url, path.join(outDir, 'scd'), 9000)]
         : vid
         ? [
+            downloadYouTubeDirect(vid, path.join(outDir, 'api')),
             ...(directUsable ? [downloadYouTubeFast(item.url, path.join(outDir, 'fast'))] : []),
             // Aniq videoning musiqasi kerak bo'lsa, boshqa qo'shiqqa o'xshash natijani olmaymiz
             ...(exact ? [] : [downloadFromSoundCloud(item.title, path.join(outDir, 'sc'))]),
@@ -5965,6 +6023,16 @@ async function ytStartupProbe() {
     });
     console.log('YouTube probe qidiruv:', s.length ? `OK ${s.length} ta, ${Date.now() - t0}ms` : `ishlamadi, ${Date.now() - t0}ms`);
     const url = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+    const tApi = Date.now();
+    const apiTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-api-'));
+    try {
+      const f = await downloadYouTubeDirect('dQw4w9WgXcQ', apiTmp, 9000);
+      console.log('YouTube probe API:', f ? `OK ${Date.now() - tApi}ms` : 'xato');
+    } catch (e) {
+      console.log('YouTube probe API: xato', Date.now() - tApi + 'ms', e.message);
+    } finally {
+      fs.rmSync(apiTmp, { recursive: true, force: true });
+    }
     const res = await Promise.all(
       YT_FAST_CLIENTS.map(async (c) => {
         const t = Date.now();
