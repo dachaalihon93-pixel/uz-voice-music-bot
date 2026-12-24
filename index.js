@@ -1130,6 +1130,7 @@ function runYtDlpVideo(url, destPattern, proxy, height, timeoutMs) {
     '--no-warnings',
     '--no-progress',
     '--js-runtimes', 'node',
+    '--force-ipv4',
     '--socket-timeout', '15',
     '--retries', '3',
     '--fragment-retries', '5',
@@ -1943,6 +1944,7 @@ function runYtDlpDownload(url, destPattern, proxy, timeoutMs) {
     '--no-warnings',
     '--no-progress',
     '--js-runtimes', 'node',
+    '--force-ipv4',
     '--socket-timeout', '15',
     '--retries', '3',
     ...ytCookieArgs(),
@@ -1985,6 +1987,7 @@ function runYtDlpWithClient(url, destPattern, client, timeoutMs) {
     '--no-warnings',
     '--no-progress',
     '--js-runtimes', 'node',
+    '--force-ipv4',
     '--socket-timeout', '7',
     '--retries', '0',
     ...ytCookieArgs(),
@@ -5978,6 +5981,17 @@ async function ytStartupProbe() {
     const okClients = res.filter((r) => r.ok).map((r) => r.c);
     if (okClients.length) ytWorkingClients = okClients;
     for (const r of res) console.log(`YouTube probe ${r.c}:`, r.ok ? `OK ${r.ms}ms` : `xato ${r.ms}ms ${r.err}`);
+    if (!okClients.length) {
+      const diag = await new Promise((resolve) => {
+        execFile(
+          YTDLP,
+          ['--no-playlist', '--js-runtimes', 'node', '--force-ipv4', '--verbose', ...ytCookieArgs(), '-f', 'bestaudio/best', '--simulate', url],
+          { timeout: 20000, maxBuffer: 4 * 1024 * 1024 },
+          (err, stdout, stderr) => resolve({ err: err ? err.code || err.message : '', out: String(stdout || '').slice(-200), errText: String(stderr || '').slice(-900) })
+        );
+      });
+      console.log('YouTube diag:', diag.out, diag.errText, diag.err || '');
+    }
   } catch (e) {
     console.error('Probe xato:', e.message);
   }
