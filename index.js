@@ -2309,8 +2309,9 @@ async function downloadYouTubeAuthHls(videoId, outDir, timeoutMs = 10000) {
   return outFile;
 }
 
-// Cookie bilan yt-dlp: web_safari mijozi HLS orqali 18-format (audio+video mp4) yuklaydi
-async function downloadYouTubeAuthYtdlp(videoId, outDir, timeoutMs = 9800) {
+// Cookie bilan yt-dlp: tv_downgraded (login bilan ishlaydigan TV mijoz) audio yuklaydi.
+// Render'ning sekin protsessorida JS challenge bir necha o'n soniya olishi mumkin.
+async function downloadYouTubeAuthYtdlp(videoId, outDir, timeoutMs = 150000) {
   fs.mkdirSync(outDir, { recursive: true });
   const args = [
     '--no-playlist',
@@ -2318,11 +2319,11 @@ async function downloadYouTubeAuthYtdlp(videoId, outDir, timeoutMs = 9800) {
     '--no-progress',
     '--js-runtimes', 'node',
     '--force-ipv4',
-    '--socket-timeout', '8',
+    '--socket-timeout', '15',
     '--retries', '0',
     ...ytCookieArgs(),
-    '--extractor-args', 'youtube:player_client=web_safari;player_skip=webpage',
-    '-f', '18/140/bestaudio/best',
+    '--extractor-args', 'youtube:player_client=tv_downgraded;player_skip=webpage',
+    '-f', '140/18/bestaudio/best',
     '-o', path.join(outDir, 'audio.%(ext)s'),
     `https://www.youtube.com/watch?v=${videoId}`,
   ];
@@ -2720,7 +2721,7 @@ async function ensureAudio(item, exact = false, allowLong = false) {
       const vid = isYt ? item.id || (String(item.url || '').match(/(?:v=|youtu\.be\/|shorts\/)([A-Za-z0-9_-]{11})/) || [])[1] : '';
       const directUsable = !(Array.isArray(ytWorkingClients) && ytWorkingClients.length === 0);
       const hasCookies = hasYtCookies();
-      const runners = isSc
+      const fastRunners = isSc
         ? [downloadFromUrlDirect(item.url, path.join(outDir, 'scd'), 9000)]
         : vid
         ? [
@@ -2736,22 +2737,25 @@ async function ensureAudio(item, exact = false, allowLong = false) {
         : exact
           ? []
           : [downloadFromSoundCloud(item.title, path.join(outDir, 'sc'))];
-      if (!runners.length) throw new Error('yuklab bo\'lmadi');
-      for (const r of runners) r.catch(() => {});
+      if (!fastRunners.length) throw new Error('yuklab bo\'lmadi');
+      for (const r of fastRunners) r.catch(() => {});
       let fullPath;
+      const fastWaitMs = !exact && vid && hasCookies ? 4000 : allowLong ? 0 : 10000;
       try {
-        // Oddiy musiqa 10 soniyadan ko'p kutmaydi: vaqt o'tsa xato qaytaramiz
-        const wait = allowLong
-          ? Promise.any(runners)
-          : Promise.race([
-              Promise.any(runners),
-              new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 10000)),
-            ]);
+        // Tez usullar (to'g'ridan-to'g'ri API, SoundCloud) odatda 1-2 soniyada tugaydi.
+        // Ular ishlamasa, cookie bilan yt-dlp ishonchli yuklaydi (sekinroq bo'lishi mumkin).
+        const wait = fastWaitMs
+          ? Promise.race([
+              Promise.any(fastRunners),
+              new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), fastWaitMs)),
+            ])
+          : Promise.any(fastRunners);
         fullPath = await wait;
       } catch (e) {
         const errs = (e && e.errors ? e.errors : []).map((x) => x && x.message).join(' | ');
-        console.error('Barcha usullar ishlamadi:', (errs || (e && e.message) || '').slice(0, 300));
-        throw new Error('yuklab bo\'lmadi');
+        console.error('Tez usullar ishlamadi:', (errs || (e && e.message) || '').slice(0, 300));
+        if (!vid || !hasCookies) throw new Error('yuklab bo\'lmadi');
+        fullPath = await downloadYouTubeAuthYtdlp(vid, path.join(outDir, 'ayt'), allowLong ? 900000 : 150000);
       }
       const stat = fs.statSync(fullPath);
       console.log('Musiqa yuklandi:', item.id, path.basename(path.dirname(fullPath)));
@@ -6270,9 +6274,20 @@ async function ytStartupProbe() {
     } catch (e) {
       console.log('YouTube probe API: xato', Date.now() - tApi + 'ms', e.message);
     } finally {
-      fs.rmSync(apiTmp, { recursive: true, force: true });
+            fs.rmSync(apiTmp, { recursive: true, force: true });
     }
-
+    if (hasYtCookies()) {
+      const aytTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-ayt-'));
+      const tAyt = Date.now();
+      try {
+        const f = await downloadYouTubeAuthYtdlp('hDOkcKL53bo', aytTmp, 150000);
+        console.log('YouTube probe auth yt-dlp:', f ? `OK ${Date.now() - tAyt}ms` : 'xato');
+      } catch (e) {
+        console.log('YouTube probe auth yt-dlp: xato', Date.now() - tAyt + 'ms', e.message);
+      } finally {
+        fs.rmSync(aytTmp, { recursive: true, force: true });
+      }
+    }
   } catch (e) {
     console.error('Probe xato:', e.message);
   }
