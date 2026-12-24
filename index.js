@@ -2043,61 +2043,128 @@ async function downloadYouTubeFast(videoUrl, outDir, timeoutMs = 9500) {
   return winner.file;
 }
 
-// Tezkor usul: YouTube Innertube player API (ANDROID_VR mijozi) orqali audio havolasini
-// to'g'ridan-to'g'ri olamiz. Render IP'sida youtube.com sahifasi 429 bloklangan bo'lsa ham,
-// bu API ishlaydi va tayyor audio 1-2 soniyada yuklanadi (yt-dlp va JS challenge kerak emas).
-const ANDROID_VR_CLIENT = {
-  clientName: 'ANDROID_VR',
-  clientVersion: '1.60.19',
-  deviceMake: 'Oculus',
-  deviceModel: 'Quest 3',
-  androidSdkVersion: 32,
-  osName: 'Android',
-  osVersion: '12',
-  hl: 'en',
-  gl: 'US',
-};
+// Tezkor usul: YouTube Innertube player API orqali audio havolasini to'g'ridan-to'g'ri olamiz.
+// VISIONOS (Apple Vision Pro) mijozi imzolangan to'g'ridan-to'g'ri audio havola beradi —
+// na n-challenge, na JS kerak. ANDROID_VR — zaxira mijoz.
+const YT_DIRECT_CLIENTS = [
+  {
+    name: 'VISIONOS',
+    ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
+    headerName: '101',
+    headerVersion: '1.02',
+    client: {
+      clientName: 'VISIONOS',
+      clientVersion: '1.02',
+      deviceMake: 'Apple',
+      deviceModel: 'RealityDevice17,1',
+      osName: 'visionOS',
+      osVersion: '26.5.23O471',
+      hl: 'en',
+      gl: 'US',
+    },
+  },
+  {
+    name: 'ANDROID_VR',
+    ua: 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+    headerName: '28',
+    headerVersion: '1.65.10',
+    client: {
+      clientName: 'ANDROID_VR',
+      clientVersion: '1.65.10',
+      deviceMake: 'Oculus',
+      deviceModel: 'Quest 3',
+      androidSdkVersion: 32,
+      osName: 'Android',
+      osVersion: '12L',
+      hl: 'en',
+      gl: 'US',
+    },
+  },
+];
 
 async function downloadYouTubeDirect(videoId, outDir, timeoutMs = 9000) {
   if (!/^[A-Za-z0-9_-]{11}$/.test(videoId || '')) throw new Error('video id xato');
   const started = Date.now();
   fs.mkdirSync(outDir, { recursive: true });
-  const r = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      context: { client: ANDROID_VR_CLIENT },
-      videoId,
-      contentCheckOk: true,
-      racyCheckOk: true,
-    }),
-    signal: AbortSignal.timeout(Math.min(5000, timeoutMs)),
-  });
-  if (!r.ok) throw new Error(`player ${r.status}`);
-  const j = await r.json();
-  const st = j && j.playabilityStatus && j.playabilityStatus.status;
-  if (st && st !== 'OK') throw new Error(`player ${st}`);
-  const all = [...((j.streamingData && j.streamingData.formats) || []), ...((j.streamingData && j.streamingData.adaptiveFormats) || [])];
-  const audio = all
-    .filter((f) => f && f.url && /^audio\//.test(f.mimeType || ''))
-    .sort((a, b) => {
-      const am = /mp4a/i.test(a.mimeType || '') ? 1 : 0;
-      const bm = /mp4a/i.test(b.mimeType || '') ? 1 : 0;
-      if (am !== bm) return bm - am;
-      return (b.bitrate || 0) - (a.bitrate || 0);
-    });
-  const pick = audio[0];
-  if (!pick) throw new Error('audio format yo\'q');
-  const remain = Math.max(1500, timeoutMs - (Date.now() - started));
-  const rr = await fetch(pick.url, { headers: { range: 'bytes=0-' }, signal: AbortSignal.timeout(remain) });
-  if (!rr.ok) throw new Error(`stream ${rr.status}`);
-  const buf = Buffer.from(await rr.arrayBuffer());
-  if (buf.length < 1000) throw new Error('stream bo\'sh');
-  const ext = /mp4/i.test(pick.mimeType || '') ? 'm4a' : 'webm';
-  const file = path.join(outDir, `audio.${ext}`);
-  fs.writeFileSync(file, buf);
-  console.log('YouTube API yukladi:', videoId, buf.length, `${Date.now() - started}ms`);
-  return file;
+  const errors = [];
+  for (const prof of YT_DIRECT_CLIENTS) {
+    if (Date.now() - started > timeoutMs - 1200) break;
+    let visitor = null;
+    let pick = null;
+    for (let attempt = 0; attempt < 2 && !pick; attempt++) {
+      const remain = Math.max(1500, timeoutMs - (Date.now() - started));
+      let r;
+      try {
+        r = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'user-agent': prof.ua,
+            'x-youtube-client-name': prof.headerName,
+            'x-youtube-client-version': prof.headerVersion,
+            'x-origin': 'https://www.youtube.com',
+            ...(visitor ? { 'x-goog-visitor-id': visitor } : {}),
+          },
+          body: JSON.stringify({
+            context: { client: { ...prof.client, ...(visitor ? { visitorData: visitor } : {}) } },
+            videoId,
+            contentCheckOk: true,
+            racyCheckOk: true,
+          }),
+          signal: AbortSignal.timeout(Math.min(4500, remain)),
+        });
+      } catch (e) {
+        errors.push(`${prof.name}: ${e.message}`);
+        break;
+      }
+      if (!r.ok) {
+        errors.push(`${prof.name}: player ${r.status}`);
+        break;
+      }
+      const j = await r.json();
+      const st = j && j.playabilityStatus && j.playabilityStatus.status;
+      const all = [...((j.streamingData && j.streamingData.formats) || []), ...((j.streamingData && j.streamingData.adaptiveFormats) || [])];
+      const audio = all
+        .filter((f) => f && f.url && /^audio\//.test(f.mimeType || '') && !/[?&]n=/.test(f.url))
+        .sort((a, b) => {
+          const am = /mp4a/i.test(a.mimeType || '') ? 1 : 0;
+          const bm = /mp4a/i.test(b.mimeType || '') ? 1 : 0;
+          if (am !== bm) return bm - am;
+          return (b.bitrate || 0) - (a.bitrate || 0);
+        });
+      if (st && st !== 'OK') {
+        errors.push(`${prof.name}: ${st}`);
+        // Bot tekshiruvi bo'lsa, YouTube bergan yangi visitor bilan yana bir marta so'raymiz
+        const nextVisitor = j && j.responseContext && j.responseContext.visitorData;
+        if (/LOGIN_REQUIRED|UNPLAYABLE|ERROR/.test(st) && nextVisitor && nextVisitor !== visitor) {
+          visitor = nextVisitor;
+          continue;
+        }
+        break;
+      }
+      if (!audio.length) {
+        errors.push(`${prof.name}: audio format yo'q`);
+        break;
+      }
+      pick = audio[0];
+    }
+    if (!pick) continue;
+    try {
+      const remain = Math.max(1500, timeoutMs - (Date.now() - started));
+      const rr = await fetch(pick.url, { headers: { range: 'bytes=0-' }, signal: AbortSignal.timeout(remain) });
+      if (!rr.ok) throw new Error(`stream ${rr.status}`);
+      const buf = Buffer.from(await rr.arrayBuffer());
+      if (buf.length < 1000) throw new Error('stream bo\'sh');
+      const ext = /mp4/i.test(pick.mimeType || '') ? 'm4a' : 'webm';
+      const file = path.join(outDir, `audio.${ext}`);
+      fs.writeFileSync(file, buf);
+      console.log('YouTube API yukladi:', videoId, prof.name, buf.length, `${Date.now() - started}ms`);
+      return file;
+    } catch (e) {
+      errors.push(`${prof.name}: ${e.message}`);
+    }
+  }
+  throw new Error(errors.join(' | ').slice(0, 250) || 'yuklab bo\'lmadi');
 }
 
 // Cookie bilan YouTube WEB player API: ba'zi qo'shiqlar (musiqa videolar) cookiesiz
@@ -2631,14 +2698,7 @@ async function ensureAudio(item, exact = false, allowLong = false) {
         : vid
         ? [
             downloadYouTubeDirect(vid, path.join(outDir, 'api')),
-            ...(hasCookies
-              ? [
-                  downloadYouTubeAuthHls(vid, path.join(outDir, 'ahls')),
-                  downloadYouTubeAuthYtdlp(vid, path.join(outDir, 'ayt')),
-                ]
-              : directUsable
-                ? [downloadYouTubeFast(item.url, path.join(outDir, 'fast'))]
-                : []),
+            ...(directUsable && !hasCookies ? [downloadYouTubeFast(item.url, path.join(outDir, 'fast'))] : []),
             // Aniq videoning musiqasi kerak bo'lsa, boshqa qo'shiqqa o'xshash natijani olmaymiz
             ...(exact ? [] : [downloadFromSoundCloud(item.title, path.join(outDir, 'sc'))]),
             (async () => {
@@ -6178,36 +6238,14 @@ async function ytStartupProbe() {
     const tApi = Date.now();
     const apiTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-api-'));
     try {
-      const f = await downloadYouTubeDirect('dQw4w9WgXcQ', apiTmp, 9000);
+      const f = await downloadYouTubeDirect('hDOkcKL53bo', apiTmp, 9000);
       console.log('YouTube probe API:', f ? `OK ${Date.now() - tApi}ms` : 'xato');
     } catch (e) {
       console.log('YouTube probe API: xato', Date.now() - tApi + 'ms', e.message);
     } finally {
       fs.rmSync(apiTmp, { recursive: true, force: true });
     }
-    // Musiqa videolari cookiesiz bloklanadi: cookie bilan HLS va yt-dlp yo'llarini tekshiramiz
-    if (hasYtCookies()) {
-      const hlsTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-hls-'));
-      const tHls = Date.now();
-      try {
-        const f = await downloadYouTubeAuthHls('hDOkcKL53bo', hlsTmp, 12000);
-        console.log('YouTube probe auth HLS:', f ? `OK ${Date.now() - tHls}ms` : 'xato');
-      } catch (e) {
-        console.log('YouTube probe auth HLS: xato', Date.now() - tHls + 'ms', e.message);
-      } finally {
-        fs.rmSync(hlsTmp, { recursive: true, force: true });
-      }
-      const ytTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-ayt-'));
-      const tYt = Date.now();
-      try {
-        const f = await downloadYouTubeAuthYtdlp('hDOkcKL53bo', ytTmp, 25000);
-        console.log('YouTube probe auth yt-dlp:', f ? `OK ${Date.now() - tYt}ms` : 'xato');
-      } catch (e) {
-        console.log('YouTube probe auth yt-dlp: xato', Date.now() - tYt + 'ms', e.message);
-      } finally {
-        fs.rmSync(ytTmp, { recursive: true, force: true });
-      }
-    }
+
   } catch (e) {
     console.error('Probe xato:', e.message);
   }
