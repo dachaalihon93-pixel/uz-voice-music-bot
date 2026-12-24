@@ -11,6 +11,7 @@ for (const k of ['log', 'error']) {
 import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
   PDF_MAX_PAGES,
@@ -2049,6 +2050,15 @@ async function downloadFromSoundCloud(title, outDir) {
   return f;
 }
 
+// Berilgan havolani (masalan SoundCloud) to'g'ridan-to'g'ri yt-dlp bilan yuklaydi
+async function downloadFromUrlDirect(url, outDir, timeoutMs = 9000) {
+  fs.mkdirSync(outDir, { recursive: true });
+  const res = await runYtDlpDownload(url, path.join(outDir, 'audio.%(ext)s'), null, timeoutMs);
+  const f = res.ok ? findAudioFile(outDir) : null;
+  if (!f) throw new Error('yuklab bo\'lmadi');
+  return f;
+}
+
 // Zaxira usul: proxylar orqali yt-dlp bilan yuklash
 async function downloadViaProxies(videoUrl, outDir, allowLong = false) {
   if (proxyPool.directBlocked === undefined) proxyPool.directBlocked = true;
@@ -2230,7 +2240,7 @@ function musicPage(id, page) {
   s.page = page;
   const start = page * MUSIC_PAGE_SIZE;
   const slice = s.items.slice(start, start + MUSIC_PAGE_SIZE);
-  const lines = slice.map((it, k) => `${start + k + 1}. ${it.title} — ${formatDuration(it.duration)}`);
+  const lines = slice.map((it, k) => `${start + k + 1}. ${it.source === 'soundcloud' ? '☁️ ' : ''}${it.title} — ${formatDuration(it.duration)}`);
   const text = `🔍 ${s.query}\n` + lines.join('\n');
   const rows = [];
   for (let i = 0; i < slice.length; i += 5) {
@@ -2258,9 +2268,25 @@ async function collectMusic(query) {
   });
   // 4 va undan ko'p so'z bo'lsa, qo'shiq matni (lyrics) sifatida ham izlaymiz
   const lyricsPromise = words.length >= 4 ? lyricsSongHits(query) : Promise.resolve([]);
-  const [direct, lyricHits] = await Promise.all([directPromise, lyricsPromise]);
+  // SoundCloud ham parallel izlanadi: YouTube yuklab bo'lmasa, ☁️ belgili natijalar ishlaydi
+  const scPromise = Promise.race([
+    searchSoundCloud(cleanSongQuery(query) || query, 10).catch(() => []),
+    new Promise((r) => setTimeout(() => r([]), 4500)),
+  ]);
+  const [direct, lyricHits, scRaw] = await Promise.all([directPromise, lyricsPromise, scPromise]);
 
   const items = direct.slice();
+  for (const x of scRaw || []) {
+    if (!x || !x.url) continue;
+    items.push({
+      id: 'sc' + createHash('md5').update(x.url).digest('hex'),
+      title: x.title,
+      duration: x.duration || 0,
+      url: x.url,
+      uploader: x.uploader || '',
+      source: 'soundcloud',
+    });
+  }
 
   // Qo'shiq matni orqali topilgan nomlarni YouTube'dan izlaymiz
   if (lyricHits.length) {
@@ -2381,29 +2407,30 @@ async function ensureAudio(item, exact = false, allowLong = false) {
   const p = (async () => {
     const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mus-'));
     try {
-      const isYt = Boolean(item.id) || /youtube\.com|youtu\.be/i.test(item.url || '');
-      if (!isYt) throw new Error('yuklab bo\'lmadi');
+      const isSc = item.source === 'soundcloud' || /soundcloud\.com/i.test(item.url || '');
+      const isYt = !isSc && (Boolean(item.id) || /youtube\.com|youtu\.be/i.test(item.url || ''));
+      if (!isYt && !isSc) throw new Error('yuklab bo\'lmadi');
       // Usullar bir vaqtda boshlanadi, qaysi biri birinchi tayyorlasa — o'sha olinadi:
       // 1) yt-dlp to'g'ridan-to'g'ri, bir nechta YouTube mijozi bilan (3-9 s),
-      // 2) proxylar orqali YouTube (faqat 1-usul kechiksa), 3) SoundCloud (aniq video bo'lmasa)
-      const vid = item.id || (String(item.url || '').match(/(?:v=|youtu\.be\/|shorts\/)([A-Za-z0-9_-]{11})/) || [])[1];
-      const runners = vid
+      // 2) SoundCloud (proxysiz), 3) proxylar orqali YouTube (kechiksa)
+      const vid = isYt ? item.id || (String(item.url || '').match(/(?:v=|youtu\.be\/|shorts\/)([A-Za-z0-9_-]{11})/) || [])[1] : '';
+      const directUsable = !(Array.isArray(ytWorkingClients) && ytWorkingClients.length === 0);
+      const runners = isSc
+        ? [downloadFromUrlDirect(item.url, path.join(outDir, 'scd'), 9000)]
+        : vid
         ? [
-            downloadYouTubeFast(item.url, path.join(outDir, 'fast')),
+            ...(directUsable ? [downloadYouTubeFast(item.url, path.join(outDir, 'fast'))] : []),
             // Aniq videoning musiqasi kerak bo'lsa, boshqa qo'shiqqa o'xshash natijani olmaymiz
             ...(exact ? [] : [downloadFromSoundCloud(item.title, path.join(outDir, 'sc'))]),
-            ...(allowLong
-              ? [
-                  (async () => {
-                    await new Promise((r) => setTimeout(r, 9000));
-                    return downloadViaProxies(item.url, path.join(outDir, 'px'), true);
-                  })(),
-                ]
-              : []),
+            (async () => {
+              await new Promise((r) => setTimeout(r, allowLong ? 9000 : 2500));
+              return downloadViaProxies(item.url, path.join(outDir, 'px'), allowLong);
+            })(),
           ]
         : exact
           ? []
           : [downloadFromSoundCloud(item.title, path.join(outDir, 'sc'))];
+      if (!runners.length) throw new Error('yuklab bo\'lmadi');
       for (const r of runners) r.catch(() => {});
       let fullPath;
       try {
