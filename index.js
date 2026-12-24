@@ -5987,10 +5987,11 @@ async function ytStartupProbe() {
           YTDLP,
           ['--no-playlist', '--js-runtimes', 'node', '--force-ipv4', '--verbose', ...ytCookieArgs(), '-f', 'bestaudio/best', '--simulate', url],
           { timeout: 20000, maxBuffer: 4 * 1024 * 1024 },
-          (err, stdout, stderr) => resolve({ err: err ? err.code || err.message : '', out: String(stdout || '').slice(-200), errText: String(stderr || '').slice(-900) })
+          (err, stdout, stderr) => resolve({ err: err ? err.code || err.message : '', signal: err ? err.signal : '', out: String(stdout || '').slice(0, 300), errText: String(stderr || '').slice(0, 1800) })
         );
       });
-      console.log('YouTube diag:', diag.out, diag.errText, diag.err || '');
+      console.log('YouTube diag ram MB:', Math.round(os.totalmem() / 1048576));
+      console.log('YouTube diag:', diag.out, diag.errText, diag.signal || '', diag.err || '');
     }
   } catch (e) {
     console.error('Probe xato:', e.message);
