@@ -2740,7 +2740,7 @@ async function ensureAudio(item, exact = false, allowLong = false) {
       if (!fastRunners.length) throw new Error('yuklab bo\'lmadi');
       for (const r of fastRunners) r.catch(() => {});
       let fullPath;
-      const fastWaitMs = !exact && vid && hasCookies ? 4000 : allowLong ? 0 : 10000;
+      const fastWaitMs = !exact && vid && hasCookies ? 1500 : allowLong ? 0 : 10000;
       try {
         // Tez usullar (to'g'ridan-to'g'ri API, SoundCloud) odatda 1-2 soniyada tugaydi.
         // Ular ishlamasa, cookie bilan yt-dlp ishonchli yuklaydi (sekinroq bo'lishi mumkin).
