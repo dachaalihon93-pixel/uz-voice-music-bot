@@ -2075,7 +2075,6 @@ async function downloadYouTubeDirect(videoId, outDir, timeoutMs = 9000) {
   });
   if (!r.ok) throw new Error(`player ${r.status}`);
   const j = await r.json();
-  console.log('YT API player:', Date.now() - started + 'ms');
   const st = j && j.playabilityStatus && j.playabilityStatus.status;
   if (st && st !== 'OK') throw new Error(`player ${st}`);
   const all = [...((j.streamingData && j.streamingData.formats) || []), ...((j.streamingData && j.streamingData.adaptiveFormats) || [])];
@@ -2090,18 +2089,14 @@ async function downloadYouTubeDirect(videoId, outDir, timeoutMs = 9000) {
   const pick = audio[0];
   if (!pick) throw new Error('audio format yo\'q');
   const remain = Math.max(1500, timeoutMs - (Date.now() - started));
-  const tStream = Date.now();
-  console.log('YT API stream boshladi:', pick.itag, pick.mimeType, pick.contentLength);
   const rr = await fetch(pick.url, { headers: { range: 'bytes=0-' }, signal: AbortSignal.timeout(remain) });
-  console.log('YT API stream javob:', rr.status, Date.now() - tStream + 'ms');
   if (!rr.ok) throw new Error(`stream ${rr.status}`);
   const buf = Buffer.from(await rr.arrayBuffer());
-  console.log('YT API stream tayyor:', buf.length, Date.now() - tStream + 'ms');
   if (buf.length < 1000) throw new Error('stream bo\'sh');
   const ext = /mp4/i.test(pick.mimeType || '') ? 'm4a' : 'webm';
   const file = path.join(outDir, `audio.${ext}`);
   fs.writeFileSync(file, buf);
-  console.log('YouTube API yukladi:', videoId, ext, buf.length, `${Date.now() - started}ms`);
+  console.log('YouTube API yukladi:', videoId, buf.length, `${Date.now() - started}ms`);
   return file;
 }
 
@@ -6027,7 +6022,6 @@ async function ytStartupProbe() {
       return [];
     });
     console.log('YouTube probe qidiruv:', s.length ? `OK ${s.length} ta, ${Date.now() - t0}ms` : `ishlamadi, ${Date.now() - t0}ms`);
-    const url = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
     const tApi = Date.now();
     const apiTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-api-'));
     try {
@@ -6037,34 +6031,6 @@ async function ytStartupProbe() {
       console.log('YouTube probe API: xato', Date.now() - tApi + 'ms', e.message);
     } finally {
       fs.rmSync(apiTmp, { recursive: true, force: true });
-    }
-    const res = await Promise.all(
-      YT_FAST_CLIENTS.map(async (c) => {
-        const t = Date.now();
-        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-'));
-        try {
-          const r = await runYtDlpWithClient(url, path.join(tmp, 'audio.%(ext)s'), c, 30000);
-          const f = r.ok ? findAudioFile(tmp) : null;
-          return { c, ok: Boolean(f), ms: Date.now() - t, err: String(r.err || '').replace(/\s+/g, ' ').slice(-80) };
-        } finally {
-          fs.rmSync(tmp, { recursive: true, force: true });
-        }
-      })
-    );
-    const okClients = res.filter((r) => r.ok).map((r) => r.c);
-    if (okClients.length) ytWorkingClients = okClients;
-    for (const r of res) console.log(`YouTube probe ${r.c}:`, r.ok ? `OK ${r.ms}ms` : `xato ${r.ms}ms ${r.err}`);
-    if (!okClients.length) {
-      const diag = await new Promise((resolve) => {
-        execFile(
-          YTDLP,
-          ['--no-playlist', '--js-runtimes', 'node', '--force-ipv4', '--verbose', ...ytCookieArgs(), '-f', 'bestaudio/best', '--simulate', url],
-          { timeout: 20000, maxBuffer: 4 * 1024 * 1024 },
-          (err, stdout, stderr) => resolve({ err: err ? err.code || err.message : '', signal: err ? err.signal : '', out: String(stdout || '').slice(0, 300), errText: String(stderr || '').slice(0, 1800) })
-        );
-      });
-      console.log('YouTube diag ram MB:', Math.round(os.totalmem() / 1048576));
-      console.log('YouTube diag:', diag.out, diag.errText, diag.signal || '', diag.err || '');
     }
   } catch (e) {
     console.error('Probe xato:', e.message);
