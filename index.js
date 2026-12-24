@@ -1996,9 +1996,10 @@ function runYtDlpWithClient(url, destPattern, client, timeoutMs) {
   let child;
   const promise = new Promise((resolve) => {
     child = execFile(YTDLP, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err)         const errText = `${String(stderr || '').trim()} ${err.code === 'ENOENT' ? 'ENOENT' : ''} ${!stderr ? String(err.message || '') : ''}`.trim();
+      if (err) {
+        const errText = `${String(stderr || '').trim()} ${err.code === 'ENOENT' ? 'ENOENT' : ''} ${!stderr ? String(err.message || '') : ''}`.trim();
         resolve({ ok: false, err: errText.slice(-300) });
-      else resolve({ ok: true });
+      } else resolve({ ok: true });
     });
   });
   promise.child = child;
