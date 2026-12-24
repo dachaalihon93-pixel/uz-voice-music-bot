@@ -2100,6 +2100,151 @@ async function downloadYouTubeDirect(videoId, outDir, timeoutMs = 9000) {
   return file;
 }
 
+// Cookie bilan YouTube WEB player API: ba'zi qo'shiqlar (musiqa videolar) cookiesiz
+// "Sign in to confirm you're not a bot" deb bloklanadi. Cookie + SAPISIDHASH bilan
+// WEB mijozi ruxsat beradi va HLS havolasini qaytaradi.
+const YT_WEB_CLIENT = { clientName: 'WEB', clientVersion: '2.20241202.07.00', hl: 'en', gl: 'US' };
+const YT_SAFARI_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15';
+
+function ytCookieJar() {
+  if (!hasYtCookies()) return null;
+  try {
+    const txt = fs.readFileSync(YT_COOKIES_FILE, 'utf8');
+    const jar = {};
+    for (const line of txt.split(/\r?\n/)) {
+      if (!line || line.startsWith('#')) continue;
+      const p = line.split('\t');
+      if (p.length >= 7) jar[p[5]] = p[6];
+    }
+    return jar.SAPISID ? jar : null;
+  } catch {
+    return null;
+  }
+}
+
+function ytWebAuthHeaders(jar) {
+  const cookie = Object.entries(jar).map(([k, v]) => `${k}=${v}`).join('; ');
+  const ts = Math.floor(Date.now() / 1000);
+  const sha1 = createHash('sha1').update(`${ts} ${jar.SAPISID} https://www.youtube.com`).digest('hex');
+  return {
+    'content-type': 'application/json',
+    cookie,
+    authorization: `SAPISIDHASH ${ts}_${sha1}`,
+    'x-origin': 'https://www.youtube.com',
+    'user-agent': YT_SAFARI_UA,
+  };
+}
+
+function remuxToM4a(tsFile, outFile, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'ffmpeg',
+      ['-y', '-hide_banner', '-loglevel', 'error', '-i', tsFile, '-vn', '-c:a', 'copy', '-movflags', '+faststart', outFile],
+      { timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err) reject(new Error('ffmpeg: ' + String(stderr || err.message || '').trim().slice(-200)));
+        else resolve(outFile);
+      }
+    );
+  });
+}
+
+async function downloadYouTubeAuthHls(videoId, outDir, timeoutMs = 10000) {
+  if (!/^[A-Za-z0-9_-]{11}$/.test(videoId || '')) throw new Error('video id xato');
+  const jar = ytCookieJar();
+  if (!jar) throw new Error('cookies yo\'q');
+  const started = Date.now();
+  const remain = () => Math.max(1500, timeoutMs - (Date.now() - started));
+  const r = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+    method: 'POST',
+    headers: ytWebAuthHeaders(jar),
+    body: JSON.stringify({
+      context: { client: YT_WEB_CLIENT },
+      videoId,
+      contentCheckOk: true,
+      racyCheckOk: true,
+    }),
+    signal: AbortSignal.timeout(Math.min(4500, remain())),
+  });
+  if (!r.ok) throw new Error(`auth player ${r.status}`);
+  const j = await r.json();
+  const st = j && j.playabilityStatus && j.playabilityStatus.status;
+  if (st && st !== 'OK') throw new Error(`auth player ${st}`);
+  const manifest = j.streamingData && j.streamingData.hlsManifestUrl;
+  if (!manifest) throw new Error('hls yo\'q');
+  const ua = { 'user-agent': YT_SAFARI_UA };
+  const mr = await fetch(manifest, { headers: ua, signal: AbortSignal.timeout(Math.min(4000, remain())) });
+  if (!mr.ok) throw new Error(`hls manifest ${mr.status}`);
+  const mt = await mr.text();
+  const lines = mt.split(/\r?\n/);
+  let pick = null;
+  let fallback = null;
+  for (let i = 0; i < lines.length - 1; i++) {
+    if (!lines[i].startsWith('#EXT-X-STREAM-INF')) continue;
+    const u = (lines[i + 1] || '').trim();
+    if (!/^https?:/.test(u)) continue;
+    if (!fallback) fallback = u;
+    if (/itag\/93\//.test(u)) { pick = u; break; } // audio 140 (128 kbps)
+  }
+  pick = pick || fallback;
+  if (!pick) throw new Error('hls variant yo\'q');
+  const vr = await fetch(pick, { headers: ua, signal: AbortSignal.timeout(Math.min(4000, remain())) });
+  if (!vr.ok) throw new Error(`hls variant ${vr.status}`);
+  const vt = await vr.text();
+  const segUrls = vt.split(/\r?\n/).map((s) => s.trim()).filter((s) => /^https?:/.test(s));
+  if (!segUrls.length) throw new Error('hls segment yo\'q');
+  const base = pick.replace(/\/[^/]*$/, '/');
+  const bufs = await Promise.all(
+    segUrls.map(async (s) => {
+      const u = s.startsWith('http') ? s : base + s;
+      const sr = await fetch(u, { headers: ua, redirect: 'follow', signal: AbortSignal.timeout(remain()) });
+      if (!sr.ok) throw new Error(`seg ${sr.status}`);
+      return Buffer.from(await sr.arrayBuffer());
+    })
+  );
+  const all = Buffer.concat(bufs);
+  if (all.length < 5000) throw new Error('hls bo\'sh');
+  fs.mkdirSync(outDir, { recursive: true });
+  const tsFile = path.join(outDir, 'audio.ts');
+  fs.writeFileSync(tsFile, all);
+  if (Date.now() - started > timeoutMs) throw new Error('hls timeout');
+  const outFile = path.join(outDir, 'audio.m4a');
+  await remuxToM4a(tsFile, outFile, remain());
+  fs.rmSync(tsFile, { force: true });
+  console.log('YouTube auth HLS yukladi:', videoId, all.length, `${Date.now() - started}ms`);
+  return outFile;
+}
+
+// Cookie bilan yt-dlp: web_safari mijozi HLS orqali 18-format (audio+video mp4) yuklaydi
+async function downloadYouTubeAuthYtdlp(videoId, outDir, timeoutMs = 9800) {
+  fs.mkdirSync(outDir, { recursive: true });
+  const args = [
+    '--no-playlist',
+    '--no-warnings',
+    '--no-progress',
+    '--js-runtimes', 'node',
+    '--force-ipv4',
+    '--socket-timeout', '8',
+    '--retries', '0',
+    ...ytCookieArgs(),
+    '--extractor-args', 'youtube:player_client=web_safari;player_skip=webpage',
+    '-f', '18/140/bestaudio/best',
+    '-o', path.join(outDir, 'audio.%(ext)s'),
+    `https://www.youtube.com/watch?v=${videoId}`,
+  ];
+  const started = Date.now();
+  await new Promise((resolve, reject) => {
+    execFile(YTDLP, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) reject(new Error(String(stderr || err.message || '').trim().replace(/\s+/g, ' ').slice(-200)));
+      else resolve();
+    });
+  });
+  const f = findAudioFile(outDir);
+  if (!f) throw new Error('audio fayl yo\'q');
+  console.log('YouTube auth yt-dlp yukladi:', videoId, `${Date.now() - started}ms`);
+  return f;
+}
+
 // SoundCloud'dan xuddi shu qo'shiqni topib yuklash (proxysiz, tez ishlaydi)
 async function downloadFromSoundCloud(title, outDir) {
   const scItems = await searchSoundCloud(cleanSongQuery(title) || title, 5).catch(() => []);
@@ -2480,12 +2625,20 @@ async function ensureAudio(item, exact = false, allowLong = false) {
       // 2) SoundCloud (proxysiz), 3) proxylar orqali YouTube (kechiksa)
       const vid = isYt ? item.id || (String(item.url || '').match(/(?:v=|youtu\.be\/|shorts\/)([A-Za-z0-9_-]{11})/) || [])[1] : '';
       const directUsable = !(Array.isArray(ytWorkingClients) && ytWorkingClients.length === 0);
+      const hasCookies = hasYtCookies();
       const runners = isSc
         ? [downloadFromUrlDirect(item.url, path.join(outDir, 'scd'), 9000)]
         : vid
         ? [
             downloadYouTubeDirect(vid, path.join(outDir, 'api')),
-            ...(directUsable ? [downloadYouTubeFast(item.url, path.join(outDir, 'fast'))] : []),
+            ...(hasCookies
+              ? [
+                  downloadYouTubeAuthHls(vid, path.join(outDir, 'ahls')),
+                  downloadYouTubeAuthYtdlp(vid, path.join(outDir, 'ayt')),
+                ]
+              : directUsable
+                ? [downloadYouTubeFast(item.url, path.join(outDir, 'fast'))]
+                : []),
             // Aniq videoning musiqasi kerak bo'lsa, boshqa qo'shiqqa o'xshash natijani olmaymiz
             ...(exact ? [] : [downloadFromSoundCloud(item.title, path.join(outDir, 'sc'))]),
             (async () => {
@@ -2510,7 +2663,7 @@ async function ensureAudio(item, exact = false, allowLong = false) {
         fullPath = await wait;
       } catch (e) {
         const errs = (e && e.errors ? e.errors : []).map((x) => x && x.message).join(' | ');
-        console.error('Barcha usullar ishlamadi:', errs.slice(0, 300));
+        console.error('Barcha usullar ishlamadi:', (errs || (e && e.message) || '').slice(0, 300));
         throw new Error('yuklab bo\'lmadi');
       }
       const stat = fs.statSync(fullPath);
@@ -6031,6 +6184,29 @@ async function ytStartupProbe() {
       console.log('YouTube probe API: xato', Date.now() - tApi + 'ms', e.message);
     } finally {
       fs.rmSync(apiTmp, { recursive: true, force: true });
+    }
+    // Musiqa videolari cookiesiz bloklanadi: cookie bilan HLS va yt-dlp yo'llarini tekshiramiz
+    if (hasYtCookies()) {
+      const hlsTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-hls-'));
+      const tHls = Date.now();
+      try {
+        const f = await downloadYouTubeAuthHls('hDOkcKL53bo', hlsTmp, 12000);
+        console.log('YouTube probe auth HLS:', f ? `OK ${Date.now() - tHls}ms` : 'xato');
+      } catch (e) {
+        console.log('YouTube probe auth HLS: xato', Date.now() - tHls + 'ms', e.message);
+      } finally {
+        fs.rmSync(hlsTmp, { recursive: true, force: true });
+      }
+      const ytTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-ayt-'));
+      const tYt = Date.now();
+      try {
+        const f = await downloadYouTubeAuthYtdlp('hDOkcKL53bo', ytTmp, 25000);
+        console.log('YouTube probe auth yt-dlp:', f ? `OK ${Date.now() - tYt}ms` : 'xato');
+      } catch (e) {
+        console.log('YouTube probe auth yt-dlp: xato', Date.now() - tYt + 'ms', e.message);
+      } finally {
+        fs.rmSync(ytTmp, { recursive: true, force: true });
+      }
     }
   } catch (e) {
     console.error('Probe xato:', e.message);
