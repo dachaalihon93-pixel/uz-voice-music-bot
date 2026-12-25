@@ -131,9 +131,13 @@ function coverTrialLeft(uid) {
 const BTN_DEPOSIT = '💰 Pul tushirish';
 const DEPOSIT_AMOUNTS = [5000, 10000, 15000, 20000];
 const accountNos = new Map(); // chatId -> hisob raqami
-const accountDeposits = []; // { t, uid, account, amount, status, method }
-const accountTransfers = []; // { t, uid, amount }
+const accountDeposits = []; // { t, uid, account, amount, status, method, by, wd }
+const accountTransfers = []; // { t, uid, amount, wd }
 const depositPick = new Map(); // chatId -> { amount, t }
+const accountWithdrawals = []; // { t, uid, amount, by, refT }
+const accountBlocked = new Set(); // vaqtincha bloklangan hisob raqami egalari
+const accAdminTarget = new Map(); // admin chatId -> hisob egasi uid
+const BTN_ACC_TOOL = '🔎 Hisob raqam orqali';
 
 const CHECK = '✅ ';
 
@@ -782,6 +786,7 @@ function coverErrorText(e) {
   if (code === 'bad_audio') return "Audio faylni o'qib bo'lmadi. Boshqa MP3 fayl yuboring.";
   if (code === 'short') return "Audio juda qisqa. Kamida 5 soniyalik qo'shiq yuboring.";
   if (code === 'long') return "Qo'shiq juda uzun. 10 daqiqagacha bo'lgan qismini yuboring.";
+  if (code === 'vocal') return "Qo'shiqdagi vokalni ajratib bo'lmadi. Qayta urinib ko'ring.";
   if (/juda katta/i.test(s)) return `Audio fayl juda katta. ${COVER_MAX_MB} MB dan kichik MP3 yuboring.`;
   if (st === 401 || st === 403 || /permission|unauthorized/i.test(s)) {
     return "Ovoz almashtirish ruxsati yo'q. ElevenLabs API kalitida voice changer ruxsati bo'lsin.";
@@ -799,6 +804,16 @@ function ffRun(args, timeoutMs = 420000) {
   return new Promise((resolve, reject) => {
     execFile('ffmpeg', args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) reject(new Error('ffmpeg: ' + String(stderr || err.message || '').trim().slice(-300)));
+      else resolve();
+    });
+  });
+}
+
+// vocalcut.py: asl qo'shiqdan vokalni spektral niqoblash bilan olib tashlaydi
+function pyRun(args, timeoutMs = 420000) {
+  return new Promise((resolve, reject) => {
+    execFile('python3', args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) reject(new Error('vocalcut: ' + String(stderr || err.message || '').trim().slice(-300)));
       else resolve();
     });
   });
@@ -931,44 +946,58 @@ async function convertCoverFull(inputBuf, voiceId) {
           '-vn', '-ar', '44100', '-ac', '2', '-b:a', '192k', partIn,
         ]);
       }
-      // 1) Vokalni musiqa fonidan ajratamiz
+      // 1) Vokalni musiqa fonidan ajratamiz (xato bo'lsa 2 marta urinamiz)
       const vocal = path.join(dir, `vocal${i}.mp3`);
       let vocalsOk = false;
-      try {
-        const isoRaw = path.join(dir, `iso${i}.mp3`);
-        fs.writeFileSync(isoRaw, await elevenIsolateVoice(fs.readFileSync(partIn)));
-        await ffRun(['-y', '-hide_banner', '-loglevel', 'error', '-i', isoRaw, '-vn', '-ar', '44100', '-ac', '2', '-b:a', '192k', vocal]);
-        const d1 = await probeDurSafe(partIn);
-        const d2 = await probeDurSafe(vocal);
-        if (!d2 || (d1 && Math.abs(d1 - d2) > 2.0)) throw new Error('vocal_align');
-        vocalsOk = true;
-      } catch (e) {
-        console.error(`Vokal ajratish xato (${i}):`, e.message);
-        fs.copyFileSync(partIn, vocal);
+      for (let attempt = 0; attempt < 2 && !vocalsOk; attempt++) {
+        try {
+          const isoRaw = path.join(dir, `iso${i}.mp3`);
+          fs.writeFileSync(isoRaw, await elevenIsolateVoice(fs.readFileSync(partIn)));
+          await ffRun(['-y', '-hide_banner', '-loglevel', 'error', '-i', isoRaw, '-vn', '-ar', '44100', '-ac', '2', '-b:a', '192k', vocal]);
+          const d1 = await probeDurSafe(partIn);
+          const d2 = await probeDurSafe(vocal);
+          if (!d2 || (d1 && Math.abs(d1 - d2) > 2.0)) throw new Error('vocal_align');
+          vocalsOk = true;
+        } catch (e) {
+          console.error(`Vokal ajratish xato (${i}, urinish ${attempt + 1}):`, e.message);
+        }
       }
+      if (!vocalsOk) throw Object.assign(new Error('vocal_fail'), { code: 'vocal' });
       // 2) Yangi ovozni faqat vokalga qo'llaymiz
       const newVoiceRaw = path.join(dir, `newv${i}.mp3`);
       fs.writeFileSync(newVoiceRaw, await elevenVoiceChanger(fs.readFileSync(vocal), voiceId));
       const voicePart = path.join(dir, `voice${i}.mp3`);
       await ffRun(['-y', '-hide_banner', '-loglevel', 'error', '-i', newVoiceRaw, '-vn', '-map_metadata', '-1', '-ar', '44100', '-ac', '1', '-b:a', '128k', voicePart]);
       voiceParts.push(voicePart);
-      // 3) Musiqa bilan variant: instrumentalni ajratib, yangi ovoz bilan qo'shamiz
+      // 3) Musiqa bilan variant: asl qo'shiqdan vokalni spektral niqoblash bilan olib tashlab,
+      //    yangi ovoz bilan qo'shamiz. (Fazada ayirish ishonchli emas — asl ovoz qolib ketadi.)
       const mixPart = path.join(dir, `mix${i}.mp3`);
       try {
-        let inst = partIn;
-        if (vocalsOk) {
-          const instFile = path.join(dir, `inst${i}.mp3`);
+        const instFile = path.join(dir, `inst${i}.mp3`);
+        let instOk = false;
+        try {
+          const wavO = path.join(dir, `orig${i}.wav`);
+          const wavV = path.join(dir, `voc${i}.wav`);
+          const wavI = path.join(dir, `inst${i}.wav`);
+          await ffRun(['-y', '-hide_banner', '-loglevel', 'error', '-i', partIn, '-vn', '-ar', '32000', '-ac', '2', '-c:a', 'pcm_s16le', wavO]);
+          await ffRun(['-y', '-hide_banner', '-loglevel', 'error', '-i', vocal, '-vn', '-ar', '32000', '-ac', '2', '-c:a', 'pcm_s16le', wavV]);
+          await pyRun([path.join(__dirname, 'vocalcut.py'), wavO, wavV, wavI]);
+          await ffRun(['-y', '-hide_banner', '-loglevel', 'error', '-i', wavI, '-vn', '-ar', '44100', '-ac', '2', '-b:a', '192k', instFile]);
+          instOk = true;
+        } catch (e) {
+          console.error(`Vokalni musiqa fonidan olib tashlash xato (${i}):`, e.message);
+        }
+        if (!instOk) {
           await ffRun([
             '-y', '-hide_banner', '-loglevel', 'error',
             '-i', partIn, '-i', vocal,
             '-filter_complex', '[1:a]volume=-1[inv];[0:a][inv]amix=inputs=2:normalize=0:duration=first[out]',
             '-map', '[out]', '-vn', '-ar', '44100', '-ac', '2', '-b:a', '192k', instFile,
           ]);
-          inst = instFile;
         }
         await ffRun([
           '-y', '-hide_banner', '-loglevel', 'error',
-          '-i', newVoiceRaw, '-i', inst,
+          '-i', newVoiceRaw, '-i', instFile,
           '-filter_complex', '[0:a][1:a]amix=inputs=2:normalize=0:duration=longest[out]',
           '-map', '[out]', '-vn', '-ar', '44100', '-ac', '2', '-b:a', '128k', mixPart,
         ]);
@@ -3573,6 +3602,7 @@ const PERMS = [
   { id: 'mandatory', label: '📌 Majburiy obunalarni boshqarish' },
   { id: 'payment', label: '💳 To\'lov sozlamalari' },
   { id: 'voicecover', label: '🎵 Ovoz almashtirish bepul' },
+  { id: 'accountops', label: '🏦 Hisob raqam bilan ishlash' },
 ];
 const ALL_PERMS = Object.fromEntries(PERMS.map((p) => [p.id, true]));
 
@@ -3789,7 +3819,7 @@ function applyData(d) {
       uid,
       price: Number(p.price) || coverPrice,
       status: p.status || 'pending',
-      method: p.method === 'balance' ? 'balance' : 'card',
+      method: p.method === 'balance' ? 'balance' : p.method === 'account' ? 'account' : 'card',
     });
   }
   if (coverPurchases.length > 5000) coverPurchases.splice(0, coverPurchases.length - 5000);
@@ -3805,6 +3835,11 @@ function applyData(d) {
   }
   for (const w of d.accountDeposits || []) mergeAccountDeposit(w);
   for (const w of d.accountTransfers || []) mergeAccountTransfer(w);
+  for (const w of d.accountWithdrawals || []) mergeAccountWithdrawal(w);
+  for (const id of d.accountBlocked || []) {
+    const idn = Number(id);
+    if (idn) accountBlocked.add(idn);
+  }
   if (Array.isArray(d.ttsPacks)) {
     const arr = d.ttsPacks
       .filter((p) => p && Number(p.chars) > 0 && Number(p.price) > 0)
@@ -3850,7 +3885,7 @@ function applyData(d) {
       chars: Number(p.chars) || 1000,
       price: Number(p.price) || 12000,
       status: p.status || 'pending',
-      method: p.method === 'balance' ? 'balance' : 'card',
+      method: p.method === 'balance' ? 'balance' : p.method === 'account' ? 'account' : 'card',
     });
   }
   if (ttsPurchases.length > 5000) ttsPurchases.splice(0, ttsPurchases.length - 5000);
@@ -3909,6 +3944,8 @@ function dataObject() {
     accountNos: Object.fromEntries(accountNos),
     accountDeposits,
     accountTransfers,
+    accountWithdrawals,
+    accountBlocked: [...accountBlocked],
   };
 }
 
@@ -4196,14 +4233,21 @@ function fmtSom(n) {
 function mergeAccountDeposit(w) {
   if (!w || !w.uid || !w.t || !w.amount) return;
   const key = `${Number(w.t)}|${Number(w.uid)}|${Number(w.amount)}`;
-  if (accountDeposits.some((x) => `${Number(x.t)}|${Number(x.uid)}|${Number(x.amount)}` === key)) return;
+  const ex = accountDeposits.find((x) => `${Number(x.t)}|${Number(x.uid)}|${Number(x.amount)}` === key);
+  if (ex) {
+    if (w.wd) ex.wd = true;
+    if (w.status && ex.status === 'pending') ex.status = w.status;
+    return;
+  }
   accountDeposits.push({
     t: Number(w.t),
     uid: Number(w.uid),
     account: String(w.account || '').replace(/\D/g, ''),
     amount: Number(w.amount),
     status: w.status || 'pending',
-    method: 'card',
+    method: w.method === 'admin' ? 'admin' : 'card',
+    ...(w.by ? { by: Number(w.by) } : {}),
+    ...(w.wd ? { wd: true } : {}),
   });
   accountDeposits.sort((a, b) => a.t - b.t);
   if (accountDeposits.length > 5000) accountDeposits.splice(0, accountDeposits.length - 5000);
@@ -4212,10 +4256,29 @@ function mergeAccountDeposit(w) {
 function mergeAccountTransfer(w) {
   if (!w || !w.uid || !w.t || !w.amount) return;
   const key = `${Number(w.t)}|${Number(w.uid)}|${Number(w.amount)}`;
-  if (accountTransfers.some((x) => `${Number(x.t)}|${Number(x.uid)}|${Number(x.amount)}` === key)) return;
-  accountTransfers.push({ t: Number(w.t), uid: Number(w.uid), amount: Number(w.amount) });
+  const ex = accountTransfers.find((x) => `${Number(x.t)}|${Number(x.uid)}|${Number(x.amount)}` === key);
+  if (ex) {
+    if (w.wd) ex.wd = true;
+    return;
+  }
+  accountTransfers.push({ t: Number(w.t), uid: Number(w.uid), amount: Number(w.amount), ...(w.wd ? { wd: true } : {}) });
   accountTransfers.sort((a, b) => a.t - b.t);
   if (accountTransfers.length > 5000) accountTransfers.splice(0, accountTransfers.length - 5000);
+}
+
+function mergeAccountWithdrawal(w) {
+  if (!w || !w.uid || !w.t || !w.amount) return;
+  const key = `${Number(w.t)}|${Number(w.uid)}|${Number(w.amount)}|${Number(w.refT) || 0}`;
+  if (accountWithdrawals.some((x) => `${Number(x.t)}|${Number(x.uid)}|${Number(x.amount)}|${Number(x.refT) || 0}` === key)) return;
+  accountWithdrawals.push({
+    t: Number(w.t),
+    uid: Number(w.uid),
+    amount: Number(w.amount),
+    by: w.by ? Number(w.by) : 0,
+    refT: Number(w.refT) || 0,
+  });
+  accountWithdrawals.sort((a, b) => a.t - b.t);
+  if (accountWithdrawals.length > 5000) accountWithdrawals.splice(0, accountWithdrawals.length - 5000);
 }
 
 function mergeWithdrawal(w) {
@@ -4288,6 +4351,9 @@ function accountBalance(uid) {
   for (const t of accountTransfers) {
     if (Number(t.uid) === uid) sum += Number(t.amount) || 0;
   }
+  for (const w of accountWithdrawals) {
+    if (Number(w.uid) === uid) sum -= Number(w.amount) || 0;
+  }
   for (const p of ttsPurchases) {
     if (Number(p.uid) === uid && p.status === 'approved' && p.method === 'account') sum -= Number(p.price) || 0;
   }
@@ -4357,7 +4423,7 @@ function settingsKeyboardFor(chatId) {
   return kb(rows);
 }
 
-ADMIN_BUTTONS.push(BTN_USERS, BTN_STATS, BTN_USAGE, BTN_PERMS, BTN_MSG, BTN_BCAST, BTN_MAND, BTN_PAYSET, ...OLD_PAY_BUTTONS);
+ADMIN_BUTTONS.push(BTN_USERS, BTN_STATS, BTN_USAGE, BTN_PERMS, BTN_MSG, BTN_BCAST, BTN_MAND, BTN_PAYSET, BTN_ACC_TOOL, ...OLD_PAY_BUTTONS);
 
 function adminKeyboardFor(chatId) {
   const rows = [];
@@ -4371,6 +4437,7 @@ function adminKeyboardFor(chatId) {
   if (comm.length) rows.push(comm);
   if (hasPerm(chatId, 'mandatory')) rows.push([{ text: BTN_MAND }]);
   if (hasPerm(chatId, 'payment')) rows.push([{ text: BTN_PAYSET }]);
+  if (hasPerm(chatId, 'accountops')) rows.push([{ text: BTN_ACC_TOOL }]);
   rows.push([{ text: BTN_BACK }]);
   return kb(rows);
 }
@@ -4400,6 +4467,75 @@ async function showPaySettings(chatId, notice) {
       ],
     },
   });
+}
+
+// ---------- Admin: hisob raqam orqali foydalanuvchini topish va boshqarish ----------
+function accAdminUidByNo(raw) {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (!digits) return null;
+  for (const [uid, no] of accountNos) {
+    if (String(no) === digits) return Number(uid);
+  }
+  return null;
+}
+
+async function askAccAdminLookup(chatId, notice) {
+  mode.set(chatId, 'admin_accno');
+  accAdminTarget.delete(Number(chatId));
+  await bot.sendMessage(
+    chatId,
+    (notice ? notice + '\n\n' : '') +
+      `🔎 Hisob raqam orqali\n\n` +
+      `💳 Foydalanuvchining hisob raqamini yuboring.\n` +
+      `✍️ Raqamni yozib yuboring. Namuna: 12345678`,
+    kb([[{ text: BTN_BACK }]])
+  );
+}
+
+function accAdminProfileContent(uid, notice) {
+  uid = Number(uid);
+  const u = users.get(uid);
+  const no = accountNos.get(uid) || '';
+  const bal = accountBalance(uid);
+  const blocked = accountBlocked.has(uid);
+  let last = null;
+  for (const d of accountDeposits) {
+    if (Number(d.uid) === uid && d.status === 'approved' && !d.wd) {
+      const t = Number(d.t) || 0;
+      if (!last || t > last.t) last = { t, amount: Number(d.amount) || 0 };
+    }
+  }
+  for (const tr of accountTransfers) {
+    if (Number(tr.uid) === uid && !tr.wd) {
+      const t = Number(tr.t) || 0;
+      if (!last || t > last.t) last = { t, amount: Number(tr.amount) || 0 };
+    }
+  }
+  const text =
+    (notice ? notice + '\n\n' : '') +
+    `👤 Foydalanuvchi profili\n\n` +
+    `🆔 ID: ${uid}\n` +
+    `👤 Ism: ${u ? u.first_name || 'Nomsiz' : 'Nomsiz'}\n` +
+    (u && u.username ? `🔗 Username: @${u.username}\n` : '') +
+    `💳 Hisob raqami: ${no}\n` +
+    `💵 Hisob raqamidagi pul: ${fmtSom(bal)} so'm\n` +
+    `🚦 Holati: ${blocked ? '🚫 vaqtincha bloklangan' : '✅ faol'}\n` +
+    `🎁 Referal hisobi: ${fmtSom(availableBalance(uid))} so'm\n` +
+    (last ? `📥 Oxirgi tushirilgan pul: ${fmtSom(last.amount)} so'm (${fmtUz(last.t)})\n` : '') +
+    (blocked ? `\n⚠️ Blok ochilmaguncha pul o'tkazish va yechish ishlamaydi.` : '');
+  const rows = [
+    [{ text: "💸 Hisob raqamga pul o'tkazish", callback_data: `accadm_add:${uid}` }],
+    [{ text: blocked ? '✅ Blokdan chiqarish' : '🚫 Hisob raqamni vaqtincha bloklash', callback_data: `accadm_blk:${uid}` }],
+    [{ text: "📤 Hisob raqamdan pul yechish", callback_data: `accadm_wd:${uid}` }],
+    [{ text: '⬅️ Ortga', callback_data: 'accadm_ask:0' }],
+  ];
+  return { text, rows };
+}
+
+async function showAccAdminProfile(chatId, uid, notice) {
+  mode.set(chatId, 'admin');
+  const c = accAdminProfileContent(uid, notice);
+  await bot.sendMessage(chatId, c.text, { reply_markup: { inline_keyboard: c.rows } });
 }
 
 function sortedUsers() {
@@ -4775,7 +4911,7 @@ function permsScreenContent(targetId, page, idx, viewerId) {
   let text =
     `🛡 ${u ? userLabel(u) : targetId} — admin ruxsatlari\n\n` +
     '✅ belgilangan ruxsatlar amal qiladi. Ruxsatni yoqish yoki o\'chirish uchun ustiga bosing:';
-  const list = PERMS.filter((p) => p.id !== 'voicecover' || isSuper(viewerId));
+  const list = PERMS.filter((p) => (p.id !== 'voicecover' && p.id !== 'accountops') || isSuper(viewerId));
   const rows = list.map((p) => [
     { text: `${a.perms[p.id] ? CHECK : ''}${p.label}`, callback_data: `aup:${targetId}:${p.id}:${page}:${idx}` },
   ]);
@@ -5058,6 +5194,7 @@ async function showAccount(chatId) {
     `💰 Mening hisobim\n\n` +
     `💳 Hisob raqamim: <code>${escHtml(accNo)}</code>\n` +
     `👆 Raqamni bir marta bosing — nusxa olinadi.\n\n` +
+    (accountBlocked.has(Number(chatId)) ? `🚫 Hisob raqami vaqtincha bloklangan. Administrator bilan bog'laning.\n\n` : '') +
     `💵 Hisob raqamidagi pul: ${fmtSom(accBal)} so'm\n` +
     `ℹ️ Bu pul faqat paket va ovoz almashtirishga ishlatiladi. Uni yechib bo'lmaydi.\n\n` +
     `👥 Taklif qilgan do'stlarim: ${st.total} ta\n` +
@@ -5085,6 +5222,14 @@ async function showAccount(chatId) {
 
 // Pul tushirish: avval hisob raqamini so'raymiz
 async function startDepositFlow(chatId) {
+  if (accountBlocked.has(Number(chatId))) {
+    await bot.sendMessage(
+      chatId,
+      `🚫 Hisob raqamingiz vaqtincha bloklangan.\n\nPul tushirish vaqtincha to'xtatilgan. Administrator bilan bog'laning.`,
+      kb([[{ text: BTN_BACK }]])
+    );
+    return;
+  }
   mode.set(chatId, 'dep_acc');
   depositPick.delete(Number(chatId));
   coverBuyAt.delete(Number(chatId));
@@ -5108,6 +5253,15 @@ async function handleAccountInput(msg, chatId, raw) {
       return true;
     }
     if (raw === BTN_ACCOUNT) return false;
+    if (accountBlocked.has(Number(chatId))) {
+      mode.set(chatId, 'main');
+      await bot.sendMessage(
+        chatId,
+        `🚫 Hisob raqamingiz vaqtincha bloklangan.\n\nPul tushirish vaqtincha to'xtatilgan. Administrator bilan bog'laning.`,
+        mainKeyboardFor(chatId)
+      );
+      return true;
+    }
     const digits = String(raw).replace(/\D/g, '');
     const own = accountNoFor(chatId);
     if (!digits || digits !== own) {
@@ -5132,6 +5286,14 @@ async function handleAccountInput(msg, chatId, raw) {
   if (m === 'acc_xfer') {
     if (raw === BTN_BACK) {
       await showAccount(chatId);
+      return true;
+    }
+    if (accountBlocked.has(Number(chatId))) {
+      await bot.sendMessage(
+        chatId,
+        `🚫 Hisob raqamingiz vaqtincha bloklangan.\n\nO'tkazma vaqtincha to'xtatilgan. Administrator bilan bog'laning.`,
+        kb([[{ text: '⬅️ Ortga' }]])
+      );
       return true;
     }
     const amount = Number(String(raw).replace(/[^\d]/g, ''));
@@ -5418,7 +5580,7 @@ function normalizePayCard(raw) {
 
 async function handleAdminInput(msg, chatId, raw, text) {
   let curMode = mode.get(chatId) || 'main';
-  if (!['admin', 'admin_mand', 'admin_addch', 'admin_msg', 'admin_bcast', 'admin_card', 'admin_pack', 'admin_coverprice'].includes(curMode)) {
+  if (!['admin', 'admin_mand', 'admin_addch', 'admin_msg', 'admin_bcast', 'admin_card', 'admin_pack', 'admin_coverprice', 'admin_accno', 'admin_accadd'].includes(curMode)) {
     if (raw === BTN_ADMIN && isAdmin(chatId)) {
       await showAdminPanel(chatId);
       return true;
@@ -5490,6 +5652,11 @@ async function handleAdminInput(msg, chatId, raw, text) {
       if (raw === BTN_PAYSET || OLD_PAY_BUTTONS.includes(raw)) {
         if (!hasPerm(chatId, 'payment')) { await bot.sendMessage(chatId, NO_PERM_TEXT); return true; }
         await showPaySettings(chatId);
+        return true;
+      }
+      if (raw === BTN_ACC_TOOL) {
+        if (!hasPerm(chatId, 'accountops')) { await bot.sendMessage(chatId, NO_PERM_TEXT); return true; }
+        await askAccAdminLookup(chatId);
         return true;
       }
       if (raw === BTN_BACK) return true;
@@ -5572,6 +5739,67 @@ async function handleAdminInput(msg, chatId, raw, text) {
       await showPaySettings(chatId, `✅ Ovoz almashtirish narxi saqlandi: ${fmtSom(coverPrice)} so'm`);
       return true;
     }
+    if (curMode === 'admin_accno') {
+      if (!hasPerm(chatId, 'accountops')) { await showAdminPanel(chatId); return true; }
+      if (raw === BTN_BACK) { await showAdminPanel(chatId, 'Qidiruv bekor qilindi.'); return true; }
+      const uid = accAdminUidByNo(raw);
+      if (!uid) {
+        await bot.sendMessage(
+          chatId,
+          '❌ Bu hisob raqami topilmadi.\n\nRaqamni tekshirib, qayta yuboring yoki «⬅️ Ortga» tugmasini bosing.',
+          kb([[{ text: '⬅️ Ortga' }]])
+        );
+        return true;
+      }
+      await showAccAdminProfile(chatId, uid);
+      return true;
+    }
+    if (curMode === 'admin_accadd') {
+      if (!hasPerm(chatId, 'accountops')) { await showAdminPanel(chatId); return true; }
+      const uid = accAdminTarget.get(Number(chatId));
+      if (raw === BTN_BACK) {
+        accAdminTarget.delete(Number(chatId));
+        if (uid) await showAccAdminProfile(chatId, uid, 'Pul o\'tkazish bekor qilindi.');
+        else await showAdminPanel(chatId, 'Pul o\'tkazish bekor qilindi.');
+        return true;
+      }
+      if (!uid) { await showAdminPanel(chatId, 'Foydalanuvchi tanlanmagan.'); return true; }
+      if (accountBlocked.has(Number(uid))) {
+        await bot.sendMessage(chatId, '🚫 Hisob raqami bloklangan. Avval blokdan chiqaring.', kb([[{ text: '⬅️ Ortga' }]]));
+        return true;
+      }
+      const amount = Number(String(raw).replace(/[^\d]/g, ''));
+      if (!(amount >= 100 && amount <= 100000000)) {
+        await bot.sendMessage(
+          chatId,
+          '❌ Summa noto\'g\'ri.\n\nFaqat raqam yozing. Namuna: 50000',
+          kb([[{ text: '⬅️ Ortga' }]])
+        );
+        return true;
+      }
+      accAdminTarget.delete(Number(chatId));
+      accountDeposits.push({
+        t: Date.now(),
+        uid: Number(uid),
+        account: accountNoFor(uid),
+        amount: Math.floor(amount),
+        status: 'approved',
+        method: 'admin',
+        by: Number(chatId),
+      });
+      accountDeposits.sort((a, b) => a.t - b.t);
+      if (accountDeposits.length > 5000) accountDeposits.splice(0, accountDeposits.length - 5000);
+      saveData();
+      await bot
+        .sendMessage(
+          uid,
+          `✅ Hisobingizga ${fmtSom(amount)} so'm pul o'tkazildi.\n\n💵 Hisob raqamidagi pul: ${fmtSom(accountBalance(uid))} so'm`,
+          mainKeyboardFor(uid)
+        )
+        .catch(() => {});
+      await showAccAdminProfile(chatId, uid, `✅ Hisob raqamga ${fmtSom(amount)} so'm o'tkazildi.`);
+      return true;
+    }
     if (curMode === 'admin_mand') {
       if (raw === BTN_BACK) { await showAdminPanel(chatId); return true; }
       if (raw === BTN_ADDCH) {
@@ -5651,12 +5879,103 @@ async function handleAdminCallback(chatId, data, msg, answer) {
       })
       .catch(() => {});
   };
-  const adminTypes = ['aul', 'aus', 'aums', 'aum', 'aub', 'aua', 'aue', 'aur', 'aurx', 'apv', 'aup', 'apaycard', 'apaypack', 'apaypdel', 'apaycover', 'ast', 'astb', 'astu', 'asv', 'afsp', 'afsu', 'afsd', 'mcok', 'mcno', 'mcd', 'mcy', 'mcdelno', 'anoop', 'ttpok', 'ttprej', 'cvok', 'cvrej', 'depok', 'deprej'];
+  const adminTypes = ['aul', 'aus', 'aums', 'aum', 'aub', 'aua', 'aue', 'aur', 'aurx', 'apv', 'aup', 'apaycard', 'apaypack', 'apaypdel', 'apaycover', 'ast', 'astb', 'astu', 'asv', 'afsp', 'afsu', 'afsd', 'mcok', 'mcno', 'mcd', 'mcy', 'mcdelno', 'anoop', 'ttpok', 'ttprej', 'cvok', 'cvrej', 'depok', 'deprej', 'accadm_ask', 'accadm_add', 'accadm_blk', 'accadm_wd'];
   if (!adminTypes.includes(type)) return false;
   if (type === 'anoop') { await answer(); return true; }
   const needPerm = (perm) => !hasPerm(chatId, perm);
 
   try {
+    if (type === 'accadm_ask') {
+      if (needPerm('accountops')) { await answer({ text: NO_PERM_TEXT }); return true; }
+      await answer();
+      await askAccAdminLookup(chatId);
+      return true;
+    }
+    if (type === 'accadm_add') {
+      if (needPerm('accountops')) { await answer({ text: NO_PERM_TEXT }); return true; }
+      const uid = Number(parts[1]);
+      if (!uid || !accountNos.has(uid)) { await answer({ text: 'Hisob raqami topilmadi.' }); return true; }
+      if (accountBlocked.has(uid)) { await answer({ text: '🚫 Hisob raqami bloklangan. Avval blokdan chiqaring.' }); return true; }
+      await answer();
+      accAdminTarget.set(Number(chatId), uid);
+      mode.set(chatId, 'admin_accadd');
+      await bot.sendMessage(
+        chatId,
+        `💸 Hisob raqamga pul o'tkazish\n\n` +
+          `👤 Foydalanuvchi ID: ${uid}\n` +
+          `💳 Hisob raqami: ${accountNos.get(uid)}\n` +
+          `💵 Hisobdagi pul: ${fmtSom(accountBalance(uid))} so'm\n\n` +
+          `Qancha pul o'tkazmoqchisiz? Miqdorni yozing.\nNamuna: 50000`,
+        kb([[{ text: '⬅️ Ortga' }]])
+      );
+      return true;
+    }
+    if (type === 'accadm_blk') {
+      if (needPerm('accountops')) { await answer({ text: NO_PERM_TEXT }); return true; }
+      const uid = Number(parts[1]);
+      if (!uid || !accountNos.has(uid)) { await answer({ text: 'Hisob raqami topilmadi.' }); return true; }
+      const wasBlocked = accountBlocked.has(uid);
+      if (wasBlocked) accountBlocked.delete(uid);
+      else accountBlocked.add(uid);
+      saveData();
+      await answer({ text: wasBlocked ? 'Blokdan chiqarildi' : 'Vaqtincha bloklandi' });
+      await bot
+        .sendMessage(
+          uid,
+          wasBlocked
+            ? '✅ Hisob raqamingiz blokdan chiqarildi. Endi pul tushirish va o\'tkazmalar ishlaydi.'
+            : "🚫 Hisob raqamingiz vaqtincha bloklangan. Administrator bilan bog'laning.",
+          mainKeyboardFor(uid)
+        )
+        .catch(() => {});
+      const c = accAdminProfileContent(
+        uid,
+        wasBlocked ? '✅ Hisob raqami blokdan chiqarildi.' : '🚫 Hisob raqami vaqtincha bloklandi.'
+      );
+      await edit(c.text, c.rows);
+      return true;
+    }
+    if (type === 'accadm_wd') {
+      if (needPerm('accountops')) { await answer({ text: NO_PERM_TEXT }); return true; }
+      const uid = Number(parts[1]);
+      if (!uid || !accountNos.has(uid)) { await answer({ text: 'Hisob raqami topilmadi.' }); return true; }
+      if (accountBlocked.has(uid)) { await answer({ text: '🚫 Hisob raqami bloklangan. Avval blokdan chiqaring.' }); return true; }
+      const bal = accountBalance(uid);
+      if (bal <= 0) { await answer({ text: "Hisob raqamida pul yo'q." }); return true; }
+      const items = [];
+      for (const d of accountDeposits) {
+        if (Number(d.uid) === uid && d.status === 'approved' && !d.wd) {
+          items.push({ t: Number(d.t) || 0, amount: Number(d.amount) || 0, rec: d });
+        }
+      }
+      for (const tr of accountTransfers) {
+        if (Number(tr.uid) === uid && !tr.wd) {
+          items.push({ t: Number(tr.t) || 0, amount: Number(tr.amount) || 0, rec: tr });
+        }
+      }
+      items.sort((a, b) => b.t - a.t);
+      if (!items.length) {
+        await answer({ text: "Yechib olish uchun tushirilgan pul topilmadi." });
+        return true;
+      }
+      const last = items[0];
+      const amount = Math.min(last.amount, bal);
+      last.rec.wd = true;
+      accountWithdrawals.push({ t: Date.now(), uid, amount, by: Number(chatId), refT: last.t });
+      if (accountWithdrawals.length > 5000) accountWithdrawals.splice(0, accountWithdrawals.length - 5000);
+      saveData();
+      await answer({ text: `✅ ${fmtSom(amount)} so'm yechildi.` });
+      await bot
+        .sendMessage(
+          uid,
+          `ℹ️ Hisob raqamingizdan ${fmtSom(amount)} so'm yechib olindi.\n\n💵 Hisob raqamidagi pul: ${fmtSom(accountBalance(uid))} so'm`,
+          mainKeyboardFor(uid)
+        )
+        .catch(() => {});
+      const c = accAdminProfileContent(uid, `✅ Hisob raqamdan ${fmtSom(amount)} so'm yechib olindi (oxirgi tushirilgan pul).`);
+      await edit(c.text, c.rows);
+      return true;
+    }
     if (type === 'apaycover') {
       if (needPerm('payment')) { await answer({ text: NO_PERM_TEXT }); return true; }
       await answer();
@@ -5767,6 +6086,10 @@ async function handleAdminCallback(chatId, data, msg, answer) {
       const d = accountDeposits.find((x) => Number(x.t) === pt);
       if (!d) { await answer({ text: 'So\'rov topilmadi.' }); return true; }
       if (d.status !== 'pending') { await answer({ text: 'Bu so\'rov allaqachon ko\'rib chiqilgan.' }); return true; }
+      if (type === 'depok' && accountBlocked.has(Number(d.uid))) {
+        await answer({ text: '🚫 Hisob raqami bloklangan. Avval blokdan chiqaring.' });
+        return true;
+      }
       await answer();
       if (type === 'depok') {
         d.status = 'approved';
@@ -5984,7 +6307,7 @@ async function handleAdminCallback(chatId, data, msg, answer) {
           toast = 'Adminlikdan bo\'shatildi';
         } else {
           blockedUsers.delete(u.id);
-          admins.set(u.id, { perms: { ...ALL_PERMS, voicecover: false } });
+          admins.set(u.id, { perms: { ...ALL_PERMS, voicecover: false, accountops: false } });
           notice = '🛡 Foydalanuvchi admin etib tayinlandi. Unga admin tugmasi ko\'rinadi.';
           toast = 'Admin etib tayinlandi';
         }
@@ -6045,7 +6368,7 @@ async function handleAdminCallback(chatId, data, msg, answer) {
       const idx = parts[4];
       const a = admins.get(targetId);
       if (!a || !PERMS.some((p) => p.id === perm)) { await answer({ text: 'Ruxsat topilmadi.' }); return true; }
-      if (perm === 'voicecover' && !isSuper(chatId)) {
+      if ((perm === 'voicecover' || perm === 'accountops') && !isSuper(chatId)) {
         await answer({ text: 'Bu ruxsatni faqat bosh admin bera oladi.' });
         return true;
       }
@@ -6297,6 +6620,16 @@ async function handleReceiptMedia(msg, chatId) {
     depositPick.delete(uid);
     coverBuyAt.delete(uid);
     ttsPick.delete(uid);
+    if (accountBlocked.has(uid)) {
+      await bot
+        .sendMessage(
+          chatId,
+          `🚫 Hisob raqamingiz vaqtincha bloklangan. Chek qabul qilinmadi. Administrator bilan bog'laning.`,
+          mainKeyboardFor(chatId)
+        )
+        .catch(() => {});
+      return true;
+    }
     const w = { t: now, uid, account: accountNoFor(uid), amount: dep.amount, status: 'pending', method: 'card' };
     mergeAccountDeposit(w);
     scheduleSave();
@@ -7196,6 +7529,10 @@ async function handleCallback(q) {
       await answer({ text: "❌ Summa noto'g'ri." });
       return;
     }
+    if (accountBlocked.has(Number(chatId))) {
+      await answer({ text: '🚫 Hisob raqami vaqtincha bloklangan.' });
+      return;
+    }
     await answer({ text: "💳 To'lov ma'lumotlari yuborilmoqda..." });
     if (!paymentCard) {
       await bot
@@ -7327,6 +7664,10 @@ async function handleCallback(q) {
   }
   if (type === 'ttsacc') {
     const uid = Number(chatId);
+    if (accountBlocked.has(uid)) {
+      await answer({ text: '🚫 Hisob raqami vaqtincha bloklangan.' });
+      return;
+    }
     const pack = ttsPackAt(id);
     const acc = accountBalance(uid);
     if (acc < pack.price) {
@@ -7463,6 +7804,10 @@ async function handleCallback(q) {
   // --- Ovoz almashtirish: hisob raqamidagi puldan sotib olish ---
   if (type === 'cvbuy') {
     const uid = Number(chatId);
+    if (accountBlocked.has(uid)) {
+      await answer({ text: '🚫 Hisob raqami vaqtincha bloklangan.' });
+      return;
+    }
     const acc = accountBalance(uid);
     if (acc < coverPrice) {
       await answer({ text: `Hisobingizda yetarli pul yo'q. Hisobingiz: ${fmtSom(acc)} so'm, narx: ${fmtSom(coverPrice)} so'm.` });
