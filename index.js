@@ -117,9 +117,23 @@ const coverCredits = new Map(); // chatId -> to'langan almashtirishlar soni
 const coverPurchases = []; // { t, uid, price, status, method }
 const coverBuyAt = new Map(); // chatId -> chek kutilayotgan vaqt
 const coverBusy = new Set();
+const COVER_FREE_TRIALS = 5; // har bir foydalanuvchiga bepul sinovlar soni
+const coverTrials = new Map(); // chatId -> ishlatilgan bepul sinovlar soni
+const coverPending = new Map(); // chatId -> { buf, voice, at }
 function coverIsFree(id) {
   return isSuper(id) || hasPerm(id, 'voicecover');
 }
+function coverTrialLeft(uid) {
+  return Math.max(0, COVER_FREE_TRIALS - (coverTrials.get(Number(uid)) || 0));
+}
+
+// Hisob raqami va pul tushirish
+const BTN_DEPOSIT = '💰 Pul tushirish';
+const DEPOSIT_AMOUNTS = [5000, 10000, 15000, 20000];
+const accountNos = new Map(); // chatId -> hisob raqami
+const accountDeposits = []; // { t, uid, account, amount, status, method }
+const accountTransfers = []; // { t, uid, amount }
+const depositPick = new Map(); // chatId -> { amount, t }
 
 const CHECK = '✅ ';
 
@@ -855,7 +869,251 @@ async function convertCoverAudio(inputBuf, voiceId) {
   }
 }
 
+// ElevenLabs Audio Isolation: vokalni ajratadi, musiqa fonini olib tashlaydi.
+async function elevenIsolateVoice(buf) {
+  if (!ELEVEN_KEY) throw new Error("ELEVENLABS_API_KEY yo'q");
+  const fd = new FormData();
+  fd.append('audio', new Blob([buf], { type: 'audio/mpeg' }), 'audio.mp3');
+  const res = await fetch('https://api.elevenlabs.io/v1/audio-isolation', {
+    method: 'POST',
+    headers: { 'xi-api-key': ELEVEN_KEY, Accept: 'audio/mpeg' },
+    body: fd,
+    signal: AbortSignal.timeout(300000),
+  });
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    const e = new Error(txt.slice(0, 300));
+    e.status = res.status;
+    throw e;
+  }
+  const out = Buffer.from(await res.arrayBuffer());
+  if (out.length < 500) throw new Error("Vokal ajratish bo'sh natija qaytardi");
+  return out;
+}
+
+async function probeDurSafe(file) {
+  try {
+    return (await probeDuration(file)) || 0;
+  } catch (e) {
+    return 0;
+  }
+}
+
+// Qo'shiqni ikkita faylga aylantiradi:
+//  voiceBuf — faqat yangi ovoz (musiqa olib tashlangan)
+//  mixBuf  — yangi ovoz + asl musiqa (ohang saqlanadi)
+async function convertCoverFull(inputBuf, voiceId) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cover-'));
+  try {
+    const src = path.join(dir, 'input');
+    fs.writeFileSync(src, inputBuf);
+    const dur = await probeDurSafe(src);
+    if (!dur) throw Object.assign(new Error('audio_duration'), { code: 'bad_audio' });
+    if (dur < 3) throw Object.assign(new Error('audio_short'), { code: 'short' });
+    if (dur > COVER_MAX_SEC) throw Object.assign(new Error('audio_long'), { code: 'long' });
+    const prep = path.join(dir, 'prep.mp3');
+    await ffRun(['-y', '-hide_banner', '-loglevel', 'error', '-i', src, '-vn', '-ar', '44100', '-ac', '2', '-b:a', '192k', prep]);
+    const total = Math.max(1, Math.ceil(dur / ELEVEN_STS_CHUNK_SEC));
+    const voiceParts = [];
+    const mixParts = [];
+    // Bo'laklar teng bo'linadi: oxirgi bo'lak juda qisqa bo'lib qolmaydi
+    const partLen = dur / total;
+    for (let i = 0; i < total; i++) {
+      const partIn = path.join(dir, `in${i}.mp3`);
+      if (total === 1) {
+        fs.copyFileSync(prep, partIn);
+      } else {
+        const start = i * partLen;
+        const len = i === total - 1 ? dur - start : partLen;
+        await ffRun([
+          '-y', '-hide_banner', '-loglevel', 'error',
+          '-ss', start.toFixed(3), '-t', len.toFixed(3), '-i', prep,
+          '-vn', '-ar', '44100', '-ac', '2', '-b:a', '192k', partIn,
+        ]);
+      }
+      // 1) Vokalni musiqa fonidan ajratamiz
+      const vocal = path.join(dir, `vocal${i}.mp3`);
+      let vocalsOk = false;
+      try {
+        const isoRaw = path.join(dir, `iso${i}.mp3`);
+        fs.writeFileSync(isoRaw, await elevenIsolateVoice(fs.readFileSync(partIn)));
+        await ffRun(['-y', '-hide_banner', '-loglevel', 'error', '-i', isoRaw, '-vn', '-ar', '44100', '-ac', '2', '-b:a', '192k', vocal]);
+        const d1 = await probeDurSafe(partIn);
+        const d2 = await probeDurSafe(vocal);
+        if (!d2 || (d1 && Math.abs(d1 - d2) > 2.0)) throw new Error('vocal_align');
+        vocalsOk = true;
+      } catch (e) {
+        console.error(`Vokal ajratish xato (${i}):`, e.message);
+        fs.copyFileSync(partIn, vocal);
+      }
+      // 2) Yangi ovozni faqat vokalga qo'llaymiz
+      const newVoiceRaw = path.join(dir, `newv${i}.mp3`);
+      fs.writeFileSync(newVoiceRaw, await elevenVoiceChanger(fs.readFileSync(vocal), voiceId));
+      const voicePart = path.join(dir, `voice${i}.mp3`);
+      await ffRun(['-y', '-hide_banner', '-loglevel', 'error', '-i', newVoiceRaw, '-vn', '-map_metadata', '-1', '-ar', '44100', '-ac', '1', '-b:a', '128k', voicePart]);
+      voiceParts.push(voicePart);
+      // 3) Musiqa bilan variant: instrumentalni ajratib, yangi ovoz bilan qo'shamiz
+      const mixPart = path.join(dir, `mix${i}.mp3`);
+      try {
+        let inst = partIn;
+        if (vocalsOk) {
+          const instFile = path.join(dir, `inst${i}.mp3`);
+          await ffRun([
+            '-y', '-hide_banner', '-loglevel', 'error',
+            '-i', partIn, '-i', vocal,
+            '-filter_complex', '[1:a]volume=-1[inv];[0:a][inv]amix=inputs=2:normalize=0:duration=first[out]',
+            '-map', '[out]', '-vn', '-ar', '44100', '-ac', '2', '-b:a', '192k', instFile,
+          ]);
+          inst = instFile;
+        }
+        await ffRun([
+          '-y', '-hide_banner', '-loglevel', 'error',
+          '-i', newVoiceRaw, '-i', inst,
+          '-filter_complex', '[0:a][1:a]amix=inputs=2:normalize=0:duration=longest[out]',
+          '-map', '[out]', '-vn', '-ar', '44100', '-ac', '2', '-b:a', '128k', mixPart,
+        ]);
+      } catch (e) {
+        console.error(`Musiqa bilan qo'shish xato (${i}):`, e.message);
+        await ffRun(['-y', '-hide_banner', '-loglevel', 'error', '-i', newVoiceRaw, '-vn', '-ar', '44100', '-ac', '2', '-b:a', '128k', mixPart]);
+      }
+      mixParts.push(mixPart);
+    }
+    const joinParts = async (files, outName) => {
+      if (files.length === 1) return fs.readFileSync(files[0]);
+      const listFile = path.join(dir, `list-${outName}.txt`);
+      fs.writeFileSync(listFile, files.map((f) => `file '${f.replace(/'/g, "'\\''")}'`).join('\n') + '\n');
+      const joined = path.join(dir, outName);
+      await ffRun(['-y', '-hide_banner', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', listFile, '-vn', '-c:a', 'copy', joined]);
+      return fs.readFileSync(joined);
+    };
+    const voiceBuf = await joinParts(voiceParts, 'voice-final.mp3');
+    const mixBuf = await joinParts(mixParts, 'mix-final.mp3');
+    return { voiceBuf, mixBuf };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function showCoverMenu(chatId) {
+  const uid = Number(chatId);
+  const voice = coverVoiceFor(chatId);
+  const free = coverIsFree(uid);
+  const cred = coverCredits.get(uid) || 0;
+  const trialLeft = coverTrialLeft(uid);
+  const acc = accountBalance(uid);
+  const head =
+    `🎵 Ovoz almashtirish\n\n` +
+    `Qo'shiqni MP3 fayl qilib yuboring — qo'shiqdagi xonanda ovozi siz tanlagan ovozga almashtiriladi. 🎶\n` +
+    `Ohang, notalar va cho'zilishlar o'zgarmaydi.\n\n` +
+    `🎙 Tanlangan ovoz: ${voice.name}\n` +
+    `Ovozni o'zgartirish: «${BTN_SETTINGS}» → «${BTN_MY_VOICES}»\n` +
+    `💵 Narx: ${fmtSom(coverPrice)} so'm (1 qo'shiq uchun)\n` +
+    `🎁 Bepul sinov: ${free ? '♾ cheksiz (admin)' : `${trialLeft} / ${COVER_FREE_TRIALS} ta qoldi`}\n` +
+    `📎 Talablar: MP3 yoki audio fayl, ${COVER_MAX_MB} MB gacha, 10 daqiqagacha.\n\n`;
+  mode.set(chatId, 'cover');
+  ttsAt.delete(chatId);
+  if (free) {
+    await bot.sendMessage(chatId, head + `🎁 Sizga bepul. Qo'shiq MP3 faylini yuboring. 🎶`, kb([[{ text: BTN_BACK }]]));
+    return;
+  }
+  if (trialLeft > 0) {
+    await bot.sendMessage(
+      chatId,
+      head + `🎁 Sizda ${trialLeft} ta bepul sinov bor. Qo'shiq MP3 faylini yuboring. 🎶`,
+      kb([[{ text: BTN_BACK }]])
+    );
+    return;
+  }
+  if (cred > 0) {
+    await bot.sendMessage(
+      chatId,
+      head + `✅ Sizda ${cred} ta to'langan almashtirish bor. Qo'shiq MP3 faylini yuboring. 🎶`,
+      kb([[{ text: BTN_BACK }]])
+    );
+    return;
+  }
+  const canAcc = acc >= coverPrice;
+  const rows = [];
+  if (canAcc) rows.push([{ text: '💳 Hisobimdan sotib olish', callback_data: 'cvbuy:0' }]);
+  rows.push([{ text: BTN_DEPOSIT, callback_data: 'depstart:0' }]);
+  rows.push([{ text: '⬅️ Ortga', callback_data: 'backmain:0' }]);
+  await bot.sendMessage(
+    chatId,
+    head +
+      `💳 Hisob raqamidagi pul: ${fmtSom(acc)} so'm\n\n` +
+      (canAcc
+        ? `ℹ️ «💳 Hisobimdan sotib olish» tugmasini bosing.`
+        : `⚠️ Hisobingizda pul yetarli emas. «${BTN_DEPOSIT}» tugmasini bosing.`),
+    { reply_markup: { inline_keyboard: rows } }
+  );
+}
+
+async function processCoverChoice(chatId, p, choice, refund) {
+  const uid = Number(chatId);
+  coverBusy.add(uid);
+  mode.set(chatId, 'main');
+  const voice = p.voice;
+  const wait = await bot
+    .sendMessage(chatId, '⏳ Qo\'shiq qayta ishlanmoqda: vokal ajratilmoqda va ovoz almashtirilmoqda. Bu bir necha daqiqa vaqt olishi mumkin...')
+    .catch(() => null);
+  try {
+    const { voiceBuf, mixBuf } = await convertCoverFull(p.buf, voice.id);
+    const safeVoice = String(voice.name || 'ovoz').replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 30) || 'ovoz';
+    const title = `Ovoz almashtirilgan qo'shiq (${voice.name})`.slice(0, 64);
+    if (wait) await bot.deleteMessage(chatId, wait.message_id).catch(() => {});
+    const sendOne = (buf, fname, caption) =>
+      bot.sendAudio(
+        chatId,
+        buf,
+        { title, caption, parse_mode: 'HTML', reply_markup: mainKeyboardFor(chatId).reply_markup },
+        { filename: fname, contentType: 'audio/mpeg' }
+      );
+    if (choice === 1 || choice === 3) {
+      await sendOne(
+        voiceBuf,
+        `qoshiq-${safeVoice}-ovoz.mp3`,
+        withPromo(`🎤 Qo'shiq «${escHtml(voice.name)}» ovozida qayta kuylatildi (faqat ovoz)`, "qo'shiq")
+      );
+    }
+    if (choice === 2 || choice === 3) {
+      await sendOne(
+        mixBuf,
+        `qoshiq-${safeVoice}-musiqa-bilan.mp3`,
+        withPromo(`🎶 Qo'shiq «${escHtml(voice.name)}» ovozida qayta kuylatildi (musiqa bilan)`, "qo'shiq")
+      );
+    }
+    addUsage(chatId, 'voice_cover', voice.name);
+    const left = coverTrialLeft(uid);
+    const extra = !coverIsFree(uid) && left > 0 ? `\n🎁 Bepul sinov: yana ${left} ta qoldi.` : '';
+    await bot
+      .sendMessage(
+        chatId,
+        `✅ Tayyor! Qo'shiq «${voice.name}» ovozida qayta kuylatildi.${extra}\nYana kerak bo'lsa «${BTN_COVER}» tugmasini bosing.`
+      )
+      .catch(() => {});
+  } catch (e) {
+    console.error('Ovoz almashtirish xato:', e.message);
+    if (refund && refund.type === 'credit') {
+      coverCredits.set(uid, (coverCredits.get(uid) || 0) + 1);
+      scheduleSave();
+    } else if (refund && refund.type === 'trial') {
+      const used = coverTrials.get(uid) || 0;
+      if (used > 1) coverTrials.set(uid, used - 1);
+      else coverTrials.delete(uid);
+      scheduleSave();
+    }
+    const txt = `❌ ${coverErrorText(e)}` + (refund ? (refund.type === 'trial' ? '\n\n🎁 Bepul sinovingiz saqlanib qoldi. Qayta urinib ko\'ring.' : '\n\n💵 To\'lovingiz saqlanib qoldi. Qayta urinib ko\'ring.') : '');
+    if (wait) {
+      await bot.editMessageText(txt, { chat_id: chatId, message_id: wait.message_id }).catch(() => {});
+    } else {
+      await bot.sendMessage(chatId, txt, mainKeyboardFor(chatId)).catch(() => {});
+    }
+  } finally {
+    coverBusy.delete(uid);
+  }
+}
+
+async function showCoverMenuOld(chatId) {
   const uid = Number(chatId);
   const voice = coverVoiceFor(chatId);
   const free = coverIsFree(uid);
@@ -904,6 +1162,105 @@ async function showCoverMenu(chatId) {
 }
 
 async function handleCoverMedia(msg, chatId) {
+  const a =
+    msg.audio ||
+    (msg.document && /^audio\//i.test(msg.document.mime_type || '') ? msg.document : null) ||
+    msg.voice ||
+    null;
+  if (!a) return false;
+  const uid = Number(chatId);
+  const curMode = mode.get(chatId) || 'main';
+  const free = coverIsFree(uid);
+  const cred = coverCredits.get(uid) || 0;
+  const trialLeft = coverTrialLeft(uid);
+  if (!(curMode === 'cover' || free || cred > 0)) {
+    await bot
+      .sendMessage(
+        chatId,
+        `🎵 Qo'shiqni o'z ovozingizda qayta kuylatish uchun avval «${BTN_COVER}» tugmasini bosing.`,
+        mainKeyboardFor(chatId)
+      )
+      .catch(() => {});
+    return true;
+  }
+  if (!(await checkSubscribed(chatId))) {
+    await sendSubscriptionPrompt(chatId);
+    return true;
+  }
+  if (coverBusy.has(uid)) {
+    await bot.sendMessage(chatId, '⏳ Oldingi qo\'shiq hali ishlanmoqda. U tugagach, keyingisini yuboring.').catch(() => {});
+    return true;
+  }
+  const dur = Number(a.duration) || 0;
+  if (dur && dur > COVER_MAX_SEC) {
+    await bot.sendMessage(chatId, `❌ ${coverErrorText({ code: 'long' })}`).catch(() => {});
+    return true;
+  }
+  if (dur && dur < 3) {
+    await bot.sendMessage(chatId, `❌ ${coverErrorText({ code: 'short' })}`).catch(() => {});
+    return true;
+  }
+  if (a.file_size && a.file_size > COVER_MAX_MB * 1024 * 1024) {
+    await bot.sendMessage(chatId, `❌ Audio fayl juda katta. ${COVER_MAX_MB} MB dan kichik MP3 yuboring.`).catch(() => {});
+    return true;
+  }
+  if (!free && cred <= 0 && trialLeft <= 0) {
+    await bot
+      .sendMessage(
+        chatId,
+        `⚠️ Bepul sinovlaringiz tugadi (${COVER_FREE_TRIALS}/${COVER_FREE_TRIALS}).\n💵 Narx: ${fmtSom(coverPrice)} so'm.`,
+        mainKeyboardFor(chatId)
+      )
+      .catch(() => {});
+    await showCoverMenu(chatId);
+    return true;
+  }
+  const wait = await bot.sendMessage(chatId, '⏳ Qo\'shiq yuklanmoqda...').catch(() => null);
+  let buf;
+  try {
+    buf = await downloadTelegramFile(bot, a.file_id);
+    if (buf.length > COVER_MAX_MB * 1024 * 1024) throw new Error('Fayl hajmi juda katta');
+  } catch (e) {
+    console.error('Ovoz almashtirish yuklash xato:', e.message);
+    if (wait) {
+      await bot
+        .editMessageText(`❌ ${coverErrorText(e)}`, { chat_id: chatId, message_id: wait.message_id })
+        .catch(() => {});
+    }
+    return true;
+  }
+  if (wait) await bot.deleteMessage(chatId, wait.message_id).catch(() => {});
+  const voice = coverVoiceFor(chatId);
+  coverPending.set(uid, { buf, voice, at: Date.now() });
+  mode.set(chatId, 'main');
+  const leftTxt = free
+    ? ''
+    : trialLeft > 0
+      ? `\n🎁 Bepul sinovingiz: yana ${trialLeft} ta`
+      : cred > 0
+        ? `\n✅ To'langan almashtirishlaringiz: ${cred} ta`
+        : '';
+  await bot.sendMessage(
+    chatId,
+    `🎵 Qo'shiq qabul qilindi!${leftTxt}\n\n` +
+      `Qaysi natmani olasiz?\n\n` +
+      `🎤 Faqat ovoz — musiqa olib tashlanadi\n` +
+      `🎶 Musiqa bilan — ohang saqlanadi\n` +
+      `🎼 Ikkisi ham — ikkala fayl`,
+    {
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: '🎤 Faqat ovoz', callback_data: 'cvout:1' }, { text: '🎶 Musiqa bilan', callback_data: 'cvout:2' }],
+          [{ text: '🎼 Ikkisi ham', callback_data: 'cvout:3' }],
+          [{ text: '⬅️ Ortga', callback_data: 'cvback:0' }],
+        ],
+      },
+    }
+  );
+  return true;
+}
+
+async function handleCoverMediaOld(msg, chatId) {
   const a =
     msg.audio ||
     (msg.document && /^audio\//i.test(msg.document.mime_type || '') ? msg.document : null) ||
@@ -3436,6 +3793,18 @@ function applyData(d) {
     });
   }
   if (coverPurchases.length > 5000) coverPurchases.splice(0, coverPurchases.length - 5000);
+  for (const [k, v] of Object.entries(d.coverTrials || {})) {
+    const id = Number(k);
+    const n = Number(v);
+    if (id && Number.isFinite(n) && n > 0) coverTrials.set(id, Math.min(100000, Math.floor(n)));
+  }
+  for (const [k, v] of Object.entries(d.accountNos || {})) {
+    const id = Number(k);
+    const no = String(v || '').replace(/\D/g, '');
+    if (id && no.length >= 6 && no.length <= 16) accountNos.set(id, no);
+  }
+  for (const w of d.accountDeposits || []) mergeAccountDeposit(w);
+  for (const w of d.accountTransfers || []) mergeAccountTransfer(w);
   if (Array.isArray(d.ttsPacks)) {
     const arr = d.ttsPacks
       .filter((p) => p && Number(p.chars) > 0 && Number(p.price) > 0)
@@ -3536,6 +3905,10 @@ function dataObject() {
     coverPrice,
     coverCredits: Object.fromEntries(coverCredits),
     coverPurchases,
+    coverTrials: Object.fromEntries(coverTrials),
+    accountNos: Object.fromEntries(accountNos),
+    accountDeposits,
+    accountTransfers,
   };
 }
 
@@ -3820,6 +4193,31 @@ function fmtSom(n) {
   return String(Math.round(Number(n) || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
 }
 
+function mergeAccountDeposit(w) {
+  if (!w || !w.uid || !w.t || !w.amount) return;
+  const key = `${Number(w.t)}|${Number(w.uid)}|${Number(w.amount)}`;
+  if (accountDeposits.some((x) => `${Number(x.t)}|${Number(x.uid)}|${Number(x.amount)}` === key)) return;
+  accountDeposits.push({
+    t: Number(w.t),
+    uid: Number(w.uid),
+    account: String(w.account || '').replace(/\D/g, ''),
+    amount: Number(w.amount),
+    status: w.status || 'pending',
+    method: 'card',
+  });
+  accountDeposits.sort((a, b) => a.t - b.t);
+  if (accountDeposits.length > 5000) accountDeposits.splice(0, accountDeposits.length - 5000);
+}
+
+function mergeAccountTransfer(w) {
+  if (!w || !w.uid || !w.t || !w.amount) return;
+  const key = `${Number(w.t)}|${Number(w.uid)}|${Number(w.amount)}`;
+  if (accountTransfers.some((x) => `${Number(x.t)}|${Number(x.uid)}|${Number(x.amount)}` === key)) return;
+  accountTransfers.push({ t: Number(w.t), uid: Number(w.uid), amount: Number(w.amount) });
+  accountTransfers.sort((a, b) => a.t - b.t);
+  if (accountTransfers.length > 5000) accountTransfers.splice(0, accountTransfers.length - 5000);
+}
+
 function mergeWithdrawal(w) {
   if (!w || !w.uid || !w.t || !w.amount || !w.method || !w.target) return;
   const key = `${Number(w.t)}|${Number(w.uid)}|${Number(w.amount)}|${w.method}|${w.target}`;
@@ -3858,7 +4256,45 @@ function balanceSpent(uid) {
 }
 
 function availableBalance(uid) {
-  return Math.max(0, referralStats(uid).balance - withdrawnTotal(uid) - balanceSpent(uid));
+  uid = Number(uid);
+  let transferred = 0;
+  for (const t of accountTransfers) {
+    if (Number(t.uid) === uid) transferred += Number(t.amount) || 0;
+  }
+  return Math.max(0, referralStats(uid).balance - withdrawnTotal(uid) - balanceSpent(uid) - transferred);
+}
+
+// Hisob raqami: har bir foydalanuvchida alohida 8 xonali raqam
+function accountNoFor(uid) {
+  uid = Number(uid);
+  let no = accountNos.get(uid);
+  if (no) return no;
+  const used = new Set(accountNos.values());
+  do {
+    no = String(Math.floor(10000000 + Math.random() * 90000000));
+  } while (used.has(no));
+  accountNos.set(uid, no);
+  scheduleSave();
+  return no;
+}
+
+// Hisob raqamidagi pul: tasdiqlangan to'ldirishlar + referaldan o'tkazmalar - xaridlar
+function accountBalance(uid) {
+  uid = Number(uid);
+  let sum = 0;
+  for (const d of accountDeposits) {
+    if (Number(d.uid) === uid && d.status === 'approved') sum += Number(d.amount) || 0;
+  }
+  for (const t of accountTransfers) {
+    if (Number(t.uid) === uid) sum += Number(t.amount) || 0;
+  }
+  for (const p of ttsPurchases) {
+    if (Number(p.uid) === uid && p.status === 'approved' && p.method === 'account') sum -= Number(p.price) || 0;
+  }
+  for (const p of coverPurchases) {
+    if (Number(p.uid) === uid && p.status === 'approved' && p.method === 'account') sum -= Number(p.price) || 0;
+  }
+  return Math.max(0, sum);
 }
 
 // Foydalanuvchi botni bloklaganini xato orqali aniqlaymiz (403 Forbidden)
@@ -4616,6 +5052,120 @@ async function showAccount(chatId) {
   const withdrawn = withdrawnTotal(chatId);
   const spent = balanceSpent(chatId);
   const balance = availableBalance(chatId);
+  const accNo = accountNoFor(chatId);
+  const accBal = accountBalance(chatId);
+  const text =
+    `💰 Mening hisobim\n\n` +
+    `💳 Hisob raqamim: <code>${escHtml(accNo)}</code>\n` +
+    `👆 Raqamni bir marta bosing — nusxa olinadi.\n\n` +
+    `💵 Hisob raqamidagi pul: ${fmtSom(accBal)} so'm\n` +
+    `ℹ️ Bu pul faqat paket va ovoz almashtirishga ishlatiladi. Uni yechib bo'lmaydi.\n\n` +
+    `👥 Taklif qilgan do'stlarim: ${st.total} ta\n` +
+    `✅ Faol do'stlar: ${st.active} ta\n` +
+    `⏳ Faol bo'lmagan do'stlar: ${st.inactive} ta\n` +
+    (st.gone ? `🚫 Botni o'chirib tashlaganlar: ${st.gone} ta (hisoblanmaydi)\n` : '') +
+    `\n💵 Referal hisobim: ${fmtSom(balance)} so'm\n` +
+    (withdrawn ? `💸 Yechib olingan: ${fmtSom(withdrawn)} so'm\n` : '') +
+    (spent ? `📦 Paketlarga sarflangan: ${fmtSom(spent)} so'm\n` : '') +
+    `ℹ️ Referal pulni yechib olish yoki hisob raqamiga o'tkazish mumkin.\n` +
+    `Har bir faol do'st uchun ${fmtSom(REF_REWARD)} so'm beriladi.`;
+  await bot.sendMessage(chatId, text, {
+    parse_mode: 'HTML',
+    reply_markup: {
+      inline_keyboard: [
+        [{ text: BTN_DEPOSIT, callback_data: 'depstart:0' }],
+        [{ text: '📥 Referal pulni hisob raqamga o\'tkazish', callback_data: 'accxfer:0' }],
+        [{ text: BTN_WITHDRAW, callback_data: 'wdr' }],
+        [{ text: '📋 Hisob raqamni nusxalash', copy_text: { text: accNo } }],
+        [{ text: '🔄 Yangilash', callback_data: 'acco' }, { text: '⬅️ Ortga', callback_data: 'backmain:0' }],
+      ],
+    },
+  });
+}
+
+// Pul tushirish: avval hisob raqamini so'raymiz
+async function startDepositFlow(chatId) {
+  mode.set(chatId, 'dep_acc');
+  depositPick.delete(Number(chatId));
+  coverBuyAt.delete(Number(chatId));
+  ttsPick.delete(Number(chatId));
+  await bot.sendMessage(
+    chatId,
+    `💰 Pul tushirish\n\n` +
+      `💳 Hisob raqamingizni yuboring.\n` +
+      `ℹ️ Hisob raqamingizni «${BTN_ACCOUNT}» bo'limidan olasiz.\n` +
+      `✍️ Raqamni yozib yuboring. Namuna: 12345678`,
+    kb([[{ text: BTN_ACCOUNT }], [{ text: BTN_BACK }]])
+  );
+}
+
+async function handleAccountInput(msg, chatId, raw) {
+  const m = mode.get(chatId) || '';
+  if (m === 'dep_acc') {
+    if (raw === BTN_BACK) {
+      mode.set(chatId, 'main');
+      await bot.sendMessage(chatId, 'Bosh menyu. Tugmalardan birini tanlang:', mainKeyboardFor(chatId));
+      return true;
+    }
+    if (raw === BTN_ACCOUNT) return false;
+    const digits = String(raw).replace(/\D/g, '');
+    const own = accountNoFor(chatId);
+    if (!digits || digits !== own) {
+      await bot.sendMessage(
+        chatId,
+        `❌ Hisob raqami noto'g'ri.\n\nHisob raqamingizni «${BTN_ACCOUNT}» bo'limidan oling va qayta yuboring.`,
+        kb([[{ text: BTN_ACCOUNT }], [{ text: BTN_BACK }]])
+      );
+      return true;
+    }
+    mode.set(chatId, 'main');
+    const rows = [];
+    for (let i = 0; i < DEPOSIT_AMOUNTS.length; i += 2) {
+      rows.push(DEPOSIT_AMOUNTS.slice(i, i + 2).map((a) => ({ text: `💵 ${fmtSom(a)} so'm`, callback_data: `depamt:${a}` })));
+    }
+    rows.push([{ text: '⬅️ Ortga', callback_data: 'depback:0' }]);
+    await bot.sendMessage(chatId, `✅ Hisob raqami tasdiqlandi: ${own}\n\n💰 Kerakli summani tanlang:`, {
+      reply_markup: { inline_keyboard: rows },
+    });
+    return true;
+  }
+  if (m === 'acc_xfer') {
+    if (raw === BTN_BACK) {
+      await showAccount(chatId);
+      return true;
+    }
+    const amount = Number(String(raw).replace(/[^\d]/g, ''));
+    const avail = availableBalance(chatId);
+    if (!amount || amount < 1000) {
+      await bot.sendMessage(chatId, `❌ Kamida 1 000 so'm kiriting.\n\n💵 Mavjud referal hisobingiz: ${fmtSom(avail)} so'm.`, kb([[{ text: BTN_BACK }]]));
+      return true;
+    }
+    if (amount > avail) {
+      await bot.sendMessage(chatId, `❌ Referal hisobingizda buncha pul yo'q.\n\n💵 Mavjud: ${fmtSom(avail)} so'm.`, kb([[{ text: BTN_BACK }]]));
+      return true;
+    }
+    accountTransfers.push({ t: Date.now(), uid: Number(chatId), amount });
+    if (accountTransfers.length > 5000) accountTransfers.splice(0, accountTransfers.length - 5000);
+    scheduleSave();
+    mode.set(chatId, 'main');
+    await bot.sendMessage(
+      chatId,
+      `✅ ${fmtSom(amount)} so'm referal hisobingizdan hisob raqamiga o'tkazildi.\n\n💵 Hisob raqamidagi pul: ${fmtSom(accountBalance(chatId))} so'm`,
+      mainKeyboardFor(chatId)
+    );
+    await showAccount(chatId);
+    return true;
+  }
+  return false;
+}
+
+async function showAccountOld(chatId) {
+  mode.set(chatId, 'main');
+  wdPending.delete(chatId);
+  const st = referralStats(chatId);
+  const withdrawn = withdrawnTotal(chatId);
+  const spent = balanceSpent(chatId);
+  const balance = availableBalance(chatId);
   const text =
     `💰 Mening hisobim\n\n` +
     `👥 Taklif qilgan do'stlarim: ${st.total} ta\n` +
@@ -5101,7 +5651,7 @@ async function handleAdminCallback(chatId, data, msg, answer) {
       })
       .catch(() => {});
   };
-  const adminTypes = ['aul', 'aus', 'aums', 'aum', 'aub', 'aua', 'aue', 'aur', 'aurx', 'apv', 'aup', 'apaycard', 'apaypack', 'apaypdel', 'apaycover', 'ast', 'astb', 'astu', 'asv', 'afsp', 'afsu', 'afsd', 'mcok', 'mcno', 'mcd', 'mcy', 'mcdelno', 'anoop', 'ttpok', 'ttprej', 'cvok', 'cvrej'];
+  const adminTypes = ['aul', 'aus', 'aums', 'aum', 'aub', 'aua', 'aue', 'aur', 'aurx', 'apv', 'aup', 'apaycard', 'apaypack', 'apaypdel', 'apaycover', 'ast', 'astb', 'astu', 'asv', 'afsp', 'afsu', 'afsd', 'mcok', 'mcno', 'mcd', 'mcy', 'mcdelno', 'anoop', 'ttpok', 'ttprej', 'cvok', 'cvrej', 'depok', 'deprej'];
   if (!adminTypes.includes(type)) return false;
   if (type === 'anoop') { await answer(); return true; }
   const needPerm = (perm) => !hasPerm(chatId, perm);
@@ -5207,6 +5757,48 @@ async function handleAdminCallback(chatId, data, msg, answer) {
         }
         await bot
           .sendMessage(p.uid, `❌ Limit sotib olish so'rovingiz rad etildi.\n\nSavol bo'lsa, adminlarga murojaat qiling.`)
+          .catch(() => {});
+      }
+      return true;
+    }
+    if (type === 'depok' || type === 'deprej') {
+      if (!isAdmin(chatId)) { await answer({ text: NO_PERM_TEXT }); return true; }
+      const pt = Number(parts[1]);
+      const d = accountDeposits.find((x) => Number(x.t) === pt);
+      if (!d) { await answer({ text: 'So\'rov topilmadi.' }); return true; }
+      if (d.status !== 'pending') { await answer({ text: 'Bu so\'rov allaqachon ko\'rib chiqilgan.' }); return true; }
+      await answer();
+      if (type === 'depok') {
+        d.status = 'approved';
+        scheduleSave();
+        const doneText = `✅ Tasdiqlandi.\n\n👤 Foydalanuvchi ID: ${d.uid}\n💳 Hisob raqami: ${d.account}\n💰 +${fmtSom(d.amount)} so'm hisobiga tushdi.`;
+        if (msg.photo || msg.document) {
+          await bot
+            .editMessageCaption(doneText, { chat_id: chatId, message_id: msg.message_id, reply_markup: { inline_keyboard: [] } })
+            .catch(() => {});
+        } else {
+          await edit(doneText);
+        }
+        await bot
+          .sendMessage(
+            d.uid,
+            `✅ To'lovingiz tasdiqlandi!\n\n💰 Hisobingizga +${fmtSom(d.amount)} so'm tushdi.\n💵 Hisob raqamidagi pul: ${fmtSom(accountBalance(d.uid))} so'm\n\nHisobingizni «${BTN_ACCOUNT}» bo'limida ko'ring.`,
+            mainKeyboardFor(d.uid)
+          )
+          .catch(() => {});
+      } else {
+        d.status = 'rejected';
+        scheduleSave();
+        const rejText = `❌ Rad etildi.\n\n👤 Foydalanuvchi ID: ${d.uid}\n💳 Hisob raqami: ${d.account}`;
+        if (msg.photo || msg.document) {
+          await bot
+            .editMessageCaption(rejText, { chat_id: chatId, message_id: msg.message_id, reply_markup: { inline_keyboard: [] } })
+            .catch(() => {});
+        } else {
+          await edit(rejText);
+        }
+        await bot
+          .sendMessage(d.uid, `❌ Hisobni to'ldirish to'lovi rad etildi.\n\nSavol bo'lsa, adminlarga murojaat qiling.`)
           .catch(() => {});
       }
       return true;
@@ -5629,7 +6221,7 @@ async function sendTtsLimitNotice(chatId, len) {
     ttsPackLines() + `\n\n` +
     `Sotib olish uchun quyidagi «🛒 Sotib olish» tugmasini bosing.`;
   await bot.sendMessage(chatId, text, {
-    reply_markup: { inline_keyboard: [[{ text: '🛒 Sotib olish', callback_data: 'ttsbuy:0' }]] },
+    reply_markup: { inline_keyboard: [[{ text: '🛒 Sotib olish', callback_data: 'ttsbuy:0' }], [{ text: '⬅️ Ortga', callback_data: 'backmain:0' }]] },
   });
 }
 
@@ -5645,6 +6237,7 @@ async function sendTtsPackMenu(chatId) {
   const btns = ttsPacks.map((p, i) => ({ text: `${i + 1}`, callback_data: `ttsbuy:${i}` }));
   const rows = [];
   for (let i = 0; i < btns.length; i += 5) rows.push(btns.slice(i, i + 5));
+  rows.push([{ text: '⬅️ Ortga', callback_data: 'ttsback:0' }]);
   await bot.sendMessage(chatId, text, { reply_markup: { inline_keyboard: rows } });
 }
 
@@ -5699,6 +6292,51 @@ async function handleReceiptMedia(msg, chatId) {
   if (!photo && !doc) return false;
   const uid = Number(chatId);
   const now = Date.now();
+  const dep = depositPick.get(uid);
+  if (dep && now - dep.t <= 60 * 60 * 1000) {
+    depositPick.delete(uid);
+    coverBuyAt.delete(uid);
+    ttsPick.delete(uid);
+    const w = { t: now, uid, account: accountNoFor(uid), amount: dep.amount, status: 'pending', method: 'card' };
+    mergeAccountDeposit(w);
+    scheduleSave();
+    const u = users.get(uid);
+    const depCaption =
+      `💳 To'lov cheki\n\n` +
+      `👤 Kimdan: ${u ? userLabel(u) : 'Nomsiz'}\n` +
+      `🆔 ID: ${chatId}\n` +
+      `💳 Hisob raqami: ${w.account}\n` +
+      `💰 Nima uchun: Hisob raqamini to'ldirish\n` +
+      `💵 Summa: ${fmtSom(w.amount)} so'm\n` +
+      `🕒 Vaqt: ${fmtUz(w.t)}`;
+    const depMarkup = {
+      reply_markup: {
+        inline_keyboard: [[
+          { text: '✅ Tasdiqlash', callback_data: `depok:${w.t}` },
+          { text: '❌ Rad etish', callback_data: `deprej:${w.t}` },
+        ]],
+      },
+    };
+    const depAdmins = new Set([SUPER_ADMIN, ...admins.keys()]);
+    for (const aid of depAdmins) {
+      if (Number(aid) === uid) continue;
+      try {
+        if (photo) await bot.sendPhoto(aid, photo, { caption: depCaption, ...depMarkup });
+        else await bot.sendDocument(aid, doc, { caption: depCaption, ...depMarkup });
+      } catch (e) {
+        console.error('Chek yuborish xato:', aid, e.message);
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    await bot
+      .sendMessage(
+        chatId,
+        `✅ Chekingiz adminlar va bot egasiga yuborildi.\n\n💰 Hisob raqamini to'ldirish\n💳 Hisob raqami: ${w.account}\n💵 Summa: ${fmtSom(w.amount)} so'm\n\nAdmin to'lovni tekshirib, hisobingizni to'ldiradi.`,
+        mainKeyboardFor(chatId)
+      )
+      .catch(() => {});
+    return true;
+  }
   const coverIntent = coverBuyAt.has(uid) && now - coverBuyAt.get(uid) <= 60 * 60 * 1000;
   if (coverIntent) {
     coverBuyAt.delete(uid);
@@ -6071,7 +6709,7 @@ bot.onText(/^\/start/, async (msg) => {
       `Mening qo'limdan keladigan ishlar:\n\n` +
       `${BTN_TTS} — matn yoki kitob beti rasmini ovozga aylantiraman. Har bir matnga ${TTS_FREE_CHARS} belgi bepul.\n` +
       `${BTN_PDF} — rasmlardagi yozuvni o'qib, nomli PDF fayl yarataman (bir vaqtda 10 tagacha rasm).\n` +
-      `${BTN_COVER} — qo'shiq MP3 faylidagi xonanda ovozini tanlagan ovozingizga almashtiradi. Narxi: ${fmtSom(coverPrice)} so'm.\n` +
+      `${BTN_COVER} — qo'shiq MP3 faylidagi xonanda ovozini tanlagan ovozingizga almashtiradi. Har bir foydalanuvchiga 5 ta bepul sinov, keyin narxi: ${fmtSom(coverPrice)} so'm.\n` +
       `🎵 Musiqa qidirish — tugma bosmasdan qo'shiq yoki ijrochi nomini yozsangiz, qo'shiqni topib yuklab beraman.\n` +
       `📸 Instagram — ochiq post yoki Reel havolasini yuborsangiz, video va rasmlarni yuklab beraman.\n` +
       `▶️ YouTube — video yoki Shorts havolasi yuborilsa, muqovasi bilan chiqadi: xohlagan sifatda (144p–1080p) video yuklab beraman yoki videoning musiqasini ajratib beraman. 50 MB dan katta videolar ham qismlarga bo'lib yuboriladi.\n` +
@@ -6125,6 +6763,7 @@ bot.on('message', async (msg) => {
   }
   // --- Yechib olish bosqichlari ---
   if (await handleWithdrawInput(msg, chatId, raw)) return;
+  if (await handleAccountInput(msg, chatId, raw)) return;
   if (await handleAdminInput(msg, chatId, raw, text)) return;
   const curMode = mode.get(chatId) || 'main';
 
@@ -6510,8 +7149,223 @@ async function handleCallback(q) {
   }
   if (await handleAdminCallback(chatId, data, msg, answer)) return;
 
+  // --- Bosh menyu va umumiy ortga ---
+  if (type === 'backmain') {
+    await answer();
+    mode.set(chatId, 'main');
+    ttsAt.delete(chatId);
+    coverPending.delete(Number(chatId));
+    wdPending.delete(chatId);
+    await bot.sendMessage(chatId, 'Bosh menyu. Tugmalardan birini tanlang:', mainKeyboardFor(chatId));
+    return;
+  }
+  if (type === 'ttsback') {
+    await answer();
+    await showSettingsMenu(chatId);
+    return;
+  }
+
+  // --- Hisob raqamini to'ldirish (pul tushirish) ---
+  if (type === 'depstart') {
+    await answer();
+    await startDepositFlow(chatId);
+    return;
+  }
+  if (type === 'depback') {
+    await answer();
+    await showAccount(chatId);
+    return;
+  }
+  if (type === 'accxfer') {
+    await answer();
+    const avail = availableBalance(Number(chatId));
+    mode.set(chatId, 'acc_xfer');
+    await bot.sendMessage(
+      chatId,
+      `📥 Referal pulni hisob raqamga o'tkazish\n\n` +
+        `💵 Mavjud referal hisobingiz: ${fmtSom(avail)} so'm\n\n` +
+        `Qancha o'tkazmoqchisiz? Miqdorni yozib yuboring.\nNamuna: 20000`,
+      kb([[{ text: BTN_BACK }]])
+    );
+    return;
+  }
+  if (type === 'depamt') {
+    const uid = Number(chatId);
+    const amount = Number(id);
+    if (!DEPOSIT_AMOUNTS.includes(amount)) {
+      await answer({ text: "❌ Summa noto'g'ri." });
+      return;
+    }
+    await answer({ text: "💳 To'lov ma'lumotlari yuborilmoqda..." });
+    if (!paymentCard) {
+      await bot
+        .sendMessage(
+          chatId,
+          "⚠️ To'lov kartasi hali qo'shilmagan. Birozdan keyin qayta urinib ko'ring yoki admin bilan bog'laning.",
+          mainKeyboardFor(chatId)
+        )
+        .catch(() => {});
+      return;
+    }
+    depositPick.set(uid, { amount, t: Date.now() });
+    coverBuyAt.delete(uid);
+    ttsPick.delete(uid);
+    const accNo = accountNoFor(uid);
+    const bu = users.get(uid);
+    notifyPaymentAdmins(
+      `🛒 Hisobni to'ldirishga kirdi\n\n` +
+        `👤 Kimdan: ${bu ? userLabel(bu) : 'Nomsiz'}\n` +
+        `🆔 ID: ${chatId}\n` +
+        `💳 Hisob raqami: ${accNo}\n` +
+        `💵 Summa: ${fmtSom(amount)} so'm\n` +
+        `🕒 Vaqt: ${fmtUz(Date.now())}\n\n` +
+        `Chek kelishi bilan yana xabar boradi.`
+    ).catch(() => {});
+    await bot
+      .editMessageText(`💵 Summa: ${fmtSom(amount)} so'm tanlandi.`, { chat_id: chatId, message_id: msg.message_id })
+      .catch(() => {});
+    await bot
+      .sendMessage(
+        chatId,
+        `💳 To'lov uchun karta\n\n` +
+          `Karta raqami: <b>${escHtml(paymentCard)}</b>\n` +
+          `Summa: <b>${escHtml(fmtSom(amount))} so'm</b>\n` +
+          `Nima uchun: Hisob raqamini to'ldirish\n` +
+          `💳 Hisob raqami: ${escHtml(accNo)}\n\n` +
+          `1. Yuqoridagi kartaga ${fmtSom(amount)} so'm o'tkazing.\n` +
+          `2. Chekni rasmga oling.\n` +
+          `3. Rasmni shu chatga yuboring va ostiga «chek» deb yozing.\n\n` +
+          `Admin chekni tekshirib, hisobingizni to'ldiradi.`,
+        { parse_mode: 'HTML', reply_markup: mainKeyboardFor(chatId).reply_markup }
+      )
+      .catch(() => {});
+    return;
+  }
+
+  // --- Ovoz almashtirish: natija tanlash (ovoz / musiqa / ikkisi) ---
+  if (type === 'cvback') {
+    await answer();
+    coverPending.delete(Number(chatId));
+    await showCoverMenu(chatId);
+    return;
+  }
+  if (type === 'cvout') {
+    await answer();
+    const uid = Number(chatId);
+    const p = coverPending.get(uid);
+    if (!p || Date.now() - p.at > 30 * 60 * 1000) {
+      coverPending.delete(uid);
+      await bot
+        .sendMessage(chatId, "⏳ Qo'shiq eskirgan. MP3 faylni qayta yuboring.", mainKeyboardFor(chatId))
+        .catch(() => {});
+      return;
+    }
+    const choice = [1, 2, 3].includes(Number(id)) ? Number(id) : 3;
+    const free = coverIsFree(uid);
+    const cred = coverCredits.get(uid) || 0;
+    const trialLeft = coverTrialLeft(uid);
+    if (!free && cred <= 0 && trialLeft <= 0) {
+      coverPending.delete(uid);
+      await bot
+        .sendMessage(
+          chatId,
+          `⚠️ Bepul sinovlaringiz tugadi (${COVER_FREE_TRIALS}/${COVER_FREE_TRIALS}).\n💵 Narx: ${fmtSom(coverPrice)} so'm.`,
+          mainKeyboardFor(chatId)
+        )
+        .catch(() => {});
+      await showCoverMenu(chatId);
+      return;
+    }
+    if (coverBusy.has(uid)) {
+      await bot.sendMessage(chatId, "⏳ Oldingi qo'shiq hali ishlanmoqda. U tugagach, yana urinib ko'ring.").catch(() => {});
+      return;
+    }
+    coverPending.delete(uid);
+    let refund = null;
+    if (!free) {
+      if (cred > 0) {
+        if (cred <= 1) coverCredits.delete(uid);
+        else coverCredits.set(uid, cred - 1);
+        refund = { type: 'credit' };
+      } else {
+        coverTrials.set(uid, (coverTrials.get(uid) || 0) + 1);
+        refund = { type: 'trial' };
+      }
+      scheduleSave();
+    }
+    await bot.editMessageReplyMarkup({ inline_keyboard: [] }, { chat_id: chatId, message_id: msg.message_id }).catch(() => {});
+    processCoverChoice(chatId, p, choice, refund).catch((e) => console.error('Ovoz almashtirish xato:', e.message));
+    return;
+  }
+
   // --- TTS limitini sotib olish ---
+  // --- TTS limitini sotib olish (hisob raqamidagi puldan) ---
   if (type === 'ttsbuy') {
+    await answer();
+    const uid = Number(chatId);
+    const pack = ttsPackAt(id);
+    ttsPick.set(uid, pack.idx);
+    coverBuyAt.delete(uid);
+    depositPick.delete(uid);
+    const acc = accountBalance(uid);
+    const canAcc = acc >= pack.price;
+    const buyText =
+      `💳 Limitni oshirish\n\n` +
+      `ℹ️ Har bir matnga ${TTS_FREE_CHARS} belgi bepul — bu limit tugamaydi.\n` +
+      `Bitta matn ${TTS_FREE_CHARS} belgidan oshsa, ortiqcha belgilar paketdan ayriladi.\n\n` +
+      `📦 Paket: ${pack.chars} belgi — ${fmtSom(pack.price)} so'm\n` +
+      `💳 Hisob raqamidagi pul: ${fmtSom(acc)} so'm\n\n` +
+      (canAcc
+        ? `ℹ️ «💳 Hisobimdan sotib olish» tugmasini bosing.`
+        : `⚠️ Hisobingizda pul yetarli emas. «${BTN_DEPOSIT}» tugmasini bosing.`);
+    const rows = [];
+    if (canAcc) rows.push([{ text: '💳 Hisobimdan sotib olish', callback_data: `ttsacc:${pack.idx}` }]);
+    rows.push([{ text: BTN_DEPOSIT, callback_data: 'depstart:0' }]);
+    rows.push([{ text: '⬅️ Ortga', callback_data: 'ttsback:0' }]);
+    await bot.sendMessage(chatId, buyText, { reply_markup: { inline_keyboard: rows } });
+    return;
+  }
+  if (type === 'ttsacc') {
+    const uid = Number(chatId);
+    const pack = ttsPackAt(id);
+    const acc = accountBalance(uid);
+    if (acc < pack.price) {
+      await answer({ text: `Hisobingizda yetarli pul yo'q. Hisobingiz: ${fmtSom(acc)} so'm, paket narxi: ${fmtSom(pack.price)} so'm.` });
+      return;
+    }
+    await answer({ text: '✅ Sotib olindi.' });
+    const w = { t: Date.now(), uid, chars: pack.chars, price: pack.price, status: 'approved', method: 'account' };
+    ttsPurchases.push(w);
+    if (ttsPurchases.length > 5000) ttsPurchases.splice(0, ttsPurchases.length - 5000);
+    ttsExtraChars.set(uid, (ttsExtraChars.get(uid) || 0) + pack.chars);
+    scheduleSave();
+    const left = ttsExtraChars.get(uid) || 0;
+    const balLeft = accountBalance(uid);
+    await bot
+      .editMessageText(
+        `✅ Paket hisobingizdan sotib olindi.\n\n📦 +${pack.chars} belgi qo'shildi\n💵 To'lov: ${fmtSom(pack.price)} so'm (hisobdan)\n📊 Qolgan paket limiti: ${left} belgi\n💵 Qolgan hisob: ${fmtSom(balLeft)} so'm`,
+        { chat_id: chatId, message_id: msg.message_id, reply_markup: { inline_keyboard: [[{ text: '⬅️ Ortga', callback_data: 'ttsback:0' }]] } }
+      )
+      .catch(() => {});
+    const bu = users.get(uid);
+    notifyPaymentAdmins(
+      `💵 Hisobdan paket sotib olindi\n\n` +
+        `👤 Kimdan: ${bu ? userLabel(bu) : 'Nomsiz'}\n` +
+        `🆔 ID: ${chatId}\n` +
+        `📦 Paket: ${pack.chars} belgi — ${fmtSom(pack.price)} so'm\n` +
+        `💵 Hisobdan ayrildi: ${fmtSom(pack.price)} so'm\n` +
+        `📊 Qolgan hisob: ${fmtSom(balLeft)} so'm\n` +
+        `🕒 Vaqt: ${fmtUz(w.t)}`
+    ).catch(() => {});
+    await bot
+      .sendMessage(
+        chatId,
+        `✅ Limit oshirildi!\n\n📦 +${pack.chars} belgi qo'shildi.\nEndi bir martada ${ttsLimitFor(uid)} belgigacha matn yuborishingiz mumkin.\n💵 Qolgan hisob: ${fmtSom(balLeft)} so'm`
+      )
+      .catch(() => {});
+    return;
+  }
+  if (type === 'ttsbuy_old') {
     await answer();
     const pack = ttsPackAt(id);
     ttsPick.set(Number(chatId), pack.idx);
@@ -6606,7 +7460,62 @@ async function handleCallback(q) {
   }
 
   // --- Ovoz almashtirish: to'lov ---
+  // --- Ovoz almashtirish: hisob raqamidagi puldan sotib olish ---
   if (type === 'cvbuy') {
+    const uid = Number(chatId);
+    const acc = accountBalance(uid);
+    if (acc < coverPrice) {
+      await answer({ text: `Hisobingizda yetarli pul yo'q. Hisobingiz: ${fmtSom(acc)} so'm, narx: ${fmtSom(coverPrice)} so'm.` });
+      await bot
+        .sendMessage(
+          chatId,
+          `⚠️ Hisobingizda pul yetarli emas.\n\n💵 Hisobingiz: ${fmtSom(acc)} so'm\n🎵 Narx: ${fmtSom(coverPrice)} so'm\n\n«${BTN_DEPOSIT}» tugmasi orqali hisobingizni to'ldiring.`,
+          {
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: BTN_DEPOSIT, callback_data: 'depstart:0' }],
+                [{ text: '⬅️ Ortga', callback_data: 'backmain:0' }],
+              ],
+            },
+          }
+        )
+        .catch(() => {});
+      return;
+    }
+    await answer({ text: '✅ Sotib olindi.' });
+    const w = { t: Date.now(), uid, price: coverPrice, status: 'approved', method: 'account' };
+    coverPurchases.push(w);
+    if (coverPurchases.length > 5000) coverPurchases.splice(0, coverPurchases.length - 5000);
+    coverCredits.set(uid, (coverCredits.get(uid) || 0) + 1);
+    scheduleSave();
+    const balLeft = accountBalance(uid);
+    await bot
+      .editMessageText(
+        `✅ Ovoz almashtirish hisobingizdan sotib olindi.\n\n🎵 +1 ta almashtirish\n💵 To'lov: ${fmtSom(w.price)} so'm (hisobdan)\n💵 Qolgan hisob: ${fmtSom(balLeft)} so'm\n\nEndi qo'shiq MP3 faylini yuboring.`,
+        { chat_id: chatId, message_id: msg.message_id, reply_markup: { inline_keyboard: [[{ text: '⬅️ Ortga', callback_data: 'backmain:0' }]] } }
+      )
+      .catch(() => {});
+    const bu = users.get(uid);
+    notifyPaymentAdmins(
+      `💵 Hisobdan ovoz almashtirish sotib olindi\n\n` +
+        `👤 Kimdan: ${bu ? userLabel(bu) : 'Nomsiz'}\n` +
+        `🆔 ID: ${chatId}\n` +
+        `🎵 Xizmat: Ovoz almashtirish — 1 qo'shiq\n` +
+        `💵 Hisobdan ayrildi: ${fmtSom(w.price)} so'm\n` +
+        `📊 Qolgan hisob: ${fmtSom(balLeft)} so'm\n` +
+        `🕒 Vaqt: ${fmtUz(w.t)}`
+    ).catch(() => {});
+    mode.set(chatId, 'cover');
+    await bot
+      .sendMessage(
+        chatId,
+        `✅ To'lov amalga oshirildi!\n\n🎵 Endi qo'shiqni MP3 fayl qilib shu chatga yuboring. Ohang va cho'zilishlar saqlanadi.`,
+        mainKeyboardFor(chatId)
+      )
+      .catch(() => {});
+    return;
+  }
+  if (type === 'cvbuy_old') {
     await answer();
     if (!paymentCard) {
       await bot
