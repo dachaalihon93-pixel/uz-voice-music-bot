@@ -872,6 +872,47 @@ async function fetchIgMedia(code) {
   return { media, cookie };
 }
 
+// InterAPI orqali yuklash (kalitsiz demo: soatiga 30 so'rov; INTERAPI_KEY bo'lsa to'g'ridan-to'g'ri)
+async function fetchIgInterApi(url) {
+  const key = (process.env.INTERAPI_KEY || '').trim();
+  const endpoint = key
+    ? `https://api.interapi.dev/api/v1/instagram?url=${encodeURIComponent(url)}`
+    : `https://interapi.dev/api/playground?path=${encodeURIComponent('/api/v1/instagram')}&query=${encodeURIComponent('url=' + encodeURIComponent(url))}`;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 45000);
+  try {
+    const res = await fetch(endpoint, {
+      headers: key ? { Accept: 'application/json', 'X-API-Key': key } : { Accept: 'application/json' },
+      signal: ctrl.signal,
+    });
+    const text = await res.text();
+    let j = null;
+    try {
+      j = JSON.parse(text);
+    } catch (e) {
+      throw new Error(`InterAPI javobi noto'g'ri (${res.status})`);
+    }
+    if (!j || j.status !== 'success') {
+      throw new Error(j && (j.detail || j.message) ? String(j.detail || j.message) : `InterAPI ${res.status}`);
+    }
+    const videos = [];
+    const images = [];
+    for (const m of Array.isArray(j.media) ? j.media : []) {
+      if (!m || typeof m.url !== 'string') continue;
+      if (m.type === 'video' && !videos.includes(m.url)) videos.push(m.url);
+      else if (m.type === 'photo' && !images.includes(m.url)) images.push(m.url);
+    }
+    if (!videos.length) {
+      for (const u of [j.video_hd_url, j.video_url]) {
+        if (typeof u === 'string' && u && !videos.includes(u)) videos.push(u);
+      }
+    }
+    return { videos, images };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // share havolasini (/share/...) haqiqiy post havolasiga aylantiradi
 async function resolveShareUrl(url) {
   const r = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': IG_UA } });
@@ -896,19 +937,33 @@ async function downloadInstagram(chatId, url) {
   const wait = await bot.sendMessage(chatId, '⏳ Video yuklanmoqda...');
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ig-'));
   try {
-    const code = igCodeFromUrl(url) || (await resolveShareUrl(url).catch((e) => {
-      console.error('Share havola ochilmadi:', e.message);
-      return null;
-    }));
-
+    let code = igCodeFromUrl(url);
     let media = null;
     let cookie = '';
-    if (code) {
-      try {
-        ({ media, cookie } = await fetchIgMedia(code));
-        console.log(`IG ${code}: ${media.videos.length} video, ${media.images.length} rasm`);
-      } catch (e) {
-        console.error('Tez usul ishlamadi, yt-dlp bilan urinamiz:', e.message);
+
+    // 1-usul: InterAPI (server IP bloklarini chetlab o'tadi, share havolani ham tushunadi)
+    try {
+      media = await fetchIgInterApi(url);
+      console.log(`IG InterAPI: ${media.videos.length} video, ${media.images.length} rasm`);
+    } catch (e) {
+      console.error('InterAPI ishlamadi:', e.message);
+    }
+
+    // 2-usul: ochiq sahifa HTML (eski tez usul)
+    if (!media || (!media.videos.length && !media.images.length)) {
+      if (!code) {
+        code = await resolveShareUrl(url).catch((e) => {
+          console.error('Share havola ochilmadi:', e.message);
+          return null;
+        });
+      }
+      if (code) {
+        try {
+          ({ media, cookie } = await fetchIgMedia(code));
+          console.log(`IG ${code}: ${media.videos.length} video, ${media.images.length} rasm`);
+        } catch (e) {
+          console.error('Tez usul ishlamadi, yt-dlp bilan urinamiz:', e.message);
+        }
       }
     }
 
@@ -986,7 +1041,9 @@ async function downloadInstagram(chatId, url) {
     console.error('Instagram xato:', e.message);
     const reason = /max-filesize|larger than|50 MB/i.test(e.message)
       ? 'Video hajmi juda katta (50 MB dan oshadi).'
-      : 'Videoni yuklab bo\'lmadi. Link ochiq (public) ekanini tekshiring yoki keyinroq qayta urinib ko\'ring.';
+      : /limit|429|band|unavailable/i.test(e.message)
+        ? 'Instagram hozir vaqtincha cheklab turibdi. 1 soatdan keyin qayta urinib ko\'ring.'
+        : 'Videoni yuklab bo\'lmadi. Link ochiq (public) ekanini tekshiring yoki keyinroq qayta urinib ko\'ring.';
     await bot.editMessageText(reason, {
       chat_id: chatId,
       message_id: wait.message_id,
