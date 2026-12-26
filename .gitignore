@@ -7,3 +7,7 @@ settings.json
 proxy-cache.json
 .env
 data.json
+seedvc-models
+voice-samples
+__pycache__
+venv

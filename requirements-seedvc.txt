@@ -1,0 +1,38 @@
+# Seed-VC qo'shiq ovozini almashtirish moduli uchun Python paketlar (bepul, lokal).
+#
+# O'rnatish (CPU):
+#   python3 -m venv venv
+#   ./venv/bin/pip install torch==2.4.0 torchaudio==2.4.0 --index-url https://download.pytorch.org/whl/cpu
+#   ./venv/bin/pip install --no-deps -r requirements-seedvc.txt
+#   ./venv/bin/pip install --no-deps "git+https://github.com/descriptinc/audiotools.git"
+#
+# GPU (CUDA) bo'lsa: torch va torchaudio ni avval PyTorch CUDA indeksidan o'rnating,
+# keyin qolgan paketlarni --no-deps bilan o'rnating.
+#
+# Ishga tushirish: botda SEEDVC_ENABLE=1, SEEDVC_PYTHON=./venv/bin/python.
+# Modellar birinchi ishga tushishda HuggingFace'dan avtomatik yuklanadi
+# (SEEDVC_HOME papkasiga, default ./seedvc-models). Render bepul tarifida (512 MB RAM)
+# bu model sig'maydi: u yerda SEEDVC_ENABLE ni yoqmang.
+torch==2.4.0
+torchaudio==2.4.0
+numpy==1.26.4
+scipy==1.13.1
+librosa==0.10.2
+soundfile==0.12.1
+huggingface_hub==0.36.0
+safetensors
+munch==4.0.0
+einops==0.8.0
+PyYAML
+transformers==4.46.3
+accelerate
+descript-audio-codec==1.0.0
+demucs==4.0.1
+dora-search==0.1.13
+omegaconf
+antlr4-python3-runtime==4.9.3
+julius
+lameenc
+openunmix
+tqdm
+treetable

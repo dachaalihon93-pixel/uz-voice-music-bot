@@ -10,7 +10,7 @@ for (const k of ['log', 'error']) {
 }
 import os from 'node:os';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
@@ -126,6 +126,210 @@ function coverIsFree(id) {
 }
 function coverTrialLeft(uid) {
   return Math.max(0, COVER_FREE_TRIALS - (coverTrials.get(Number(uid)) || 0));
+}
+
+// ---------- Seed-VC: bepul, lokal qo'shiq ovozini almashtirish (ElevenLabs'siz) ----------
+// Python xizmat seedvc_cover.py ni ishlatadi (Seed-VC + Demucs + FFmpeg).
+// Yoqish: SEEDVC_ENABLE=1 muhit o'zgaruvchisi. Render bepul tarifida (512 MB) bu model
+// sig'maydi, shuning uchun u yerda o'chiq turadi va eski ElevenLabs ishlayveradi.
+const SEEDVC_ENABLED = /^(1|true|yes)$/i.test(process.env.SEEDVC_ENABLE || '');
+const SEEDVC_PY = process.env.SEEDVC_PYTHON || 'python3';
+const SEEDVC_SCRIPT = path.join(__dirname, 'seedvc_cover.py');
+const SEEDVC_STEPS = Math.max(1, Math.min(100, Math.floor(Number(process.env.SEEDVC_STEPS) || 25)));
+const SEEDVC_TIMEOUT_MS = Math.max(60000, Number(process.env.SEEDVC_TIMEOUT_SEC) || 3600) * 1000;
+const VOICE_SAMPLES_DIR = path.join(__dirname, 'voice-samples');
+
+function voiceSampleRel(uid, voiceId) {
+  const safe = String(voiceId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+  if (!safe) return null;
+  return `voice-samples/${Number(uid)}-${safe}.ogg`;
+}
+
+function voiceSampleSaveLocal(rel, buf) {
+  try {
+    const file = path.join(__dirname, rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, buf);
+    return file;
+  } catch (e) {
+    console.error('Ovoz namunasi saqlanmadi:', e.message);
+    return null;
+  }
+}
+
+async function ghFileRequest(method, relPath, body) {
+  if (!GH_DATA_TOKEN) return null;
+  const res = await fetch(`https://api.github.com/repos/${GH_DATA_REPO}/contents/${relPath}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${GH_DATA_TOKEN}`,
+      Accept: 'application/vnd.github+json',
+      ...(body ? { 'Content-Type': 'application/json' } : {}),
+      'User-Agent': 'uz-voice-bot',
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`GitHub ${res.status}`);
+  return res.json().catch(() => null);
+}
+
+async function voiceSampleSaveCloud(rel, buf) {
+  try {
+    await ghFileRequest('PUT', rel, { message: `Ovoz namunasi: ${rel}`, content: buf.toString('base64') });
+  } catch (e) {
+    console.error('Ovoz namunasi bulutga saqlanmadi:', e.message);
+  }
+}
+
+async function voiceSampleDeleteCloud(rel) {
+  try {
+    const cur = await ghFileRequest('GET', rel);
+    if (cur && cur.sha) await ghFileRequest('DELETE', rel, { message: `Ovoz namunasi o'chirildi: ${rel}`, sha: cur.sha });
+  } catch (e) {
+    console.error('Ovoz namunasi bulutdan o\'chmadi:', e.message);
+  }
+}
+
+function voiceSampleDeleteLocal(rel) {
+  try {
+    const file = path.join(__dirname, rel);
+    if (fs.existsSync(file)) fs.unlinkSync(file);
+  } catch { /* muhim emas */ }
+}
+
+async function voiceSampleGet(uid, voice) {
+  // Foydalanuvchining saqlangan asl ovoz namunasi (lokal yoki bulutdan)
+  const rel = voice && voice.sample ? String(voice.sample) : '';
+  if (!rel || !/^voice-samples\/[A-Za-z0-9_.-]+$/.test(rel)) return null;
+  const local = path.join(__dirname, rel);
+  if (fs.existsSync(local)) return local;
+  const cloud = await ghFileRequest('GET', rel).catch(() => null);
+  if (!cloud || !cloud.content) return null;
+  return voiceSampleSaveLocal(rel, Buffer.from(cloud.content, 'base64'));
+}
+
+// Seed-VC Python xizmati: model bir marta yuklanadi va jarayon ishlaguncha xotirada qoladi
+let seedvcProc = null;
+let seedvcReqSeq = 0;
+const seedvcWaiters = new Map();
+
+function seedvcStart() {
+  if (seedvcProc && !seedvcProc.killed && seedvcProc.exitCode === null) return seedvcProc;
+  const env = { ...process.env };
+  if (!env.SEEDVC_HOME) {
+    const local = path.join(__dirname, 'seedvc-models');
+    if (fs.existsSync(local)) env.SEEDVC_HOME = local;
+  }
+  const proc = spawn(SEEDVC_PY, [SEEDVC_SCRIPT, '--worker'], { cwd: __dirname, env, stdio: ['pipe', 'pipe', 'pipe'] });
+  seedvcProc = proc;
+  let outBuf = '';
+  proc.stdout.on('data', (chunk) => {
+    outBuf += chunk.toString('utf8');
+    let idx;
+    while ((idx = outBuf.indexOf('\n')) >= 0) {
+      const line = outBuf.slice(0, idx).trim();
+      outBuf = outBuf.slice(idx + 1);
+      if (!line) continue;
+      let msg;
+      try { msg = JSON.parse(line); } catch { console.error('Seed-VC javob xato:', line.slice(0, 200)); continue; }
+      const w = seedvcWaiters.get(msg.id);
+      if (!w) continue;
+      seedvcWaiters.delete(msg.id);
+      clearTimeout(w.timer);
+      if (msg.ok) w.resolve(msg);
+      else w.reject(Object.assign(new Error(msg.message || 'Seed-VC xato'), { code: msg.error || 'seedvc' }));
+    }
+  });
+  proc.stderr.on('data', (d) => {
+    const s = d.toString().replace(/\r/g, '').trim();
+    if (s) console.log('Seed-VC:', s.slice(-500));
+  });
+  const fail = (why) => {
+    if (seedvcProc === proc) seedvcProc = null;
+    for (const w of seedvcWaiters.values()) {
+      clearTimeout(w.timer);
+      w.reject(Object.assign(new Error(why), { code: 'seedvc' }));
+    }
+    seedvcWaiters.clear();
+  };
+  proc.on('exit', (code, sig) => fail(`Seed-VC jarayoni to'xtadi (${code || sig})`));
+  proc.on('error', (e) => fail('Seed-VC ishga tushmadi: ' + e.message));
+  console.log('Seed-VC xizmati ishga tushdi (PID', proc.pid + ')');
+  return proc;
+}
+
+function seedvcRequest(req, timeoutMs = SEEDVC_TIMEOUT_MS) {
+  return new Promise((resolve, reject) => {
+    let proc;
+    try { proc = seedvcStart(); } catch (e) { reject(Object.assign(e, { code: 'seedvc' })); return; }
+    const id = ++seedvcReqSeq;
+    const timer = setTimeout(() => { seedvcWaiters.delete(id); reject(Object.assign(new Error('Seed-VC vaqt tugadi'), { code: 'seedvc' })); }, timeoutMs);
+    timer.unref?.();
+    seedvcWaiters.set(id, { resolve, reject, timer });
+    try {
+      proc.stdin.write(JSON.stringify({ ...req, id }) + '\n');
+    } catch (e) {
+      clearTimeout(timer);
+      seedvcWaiters.delete(id);
+      reject(Object.assign(e, { code: 'seedvc' }));
+    }
+  });
+}
+
+function seedvcStop() {
+  if (!seedvcProc) return;
+  try { seedvcProc.stdin.write(JSON.stringify({ id: ++seedvcReqSeq, cmd: 'shutdown' }) + '\n'); } catch { /* muhim emas */ }
+  try { seedvcProc.kill('SIGTERM'); } catch { /* muhim emas */ }
+  seedvcProc = null;
+}
+
+// Seed-VC orqali qo'shiqni cover qilish: foydalanuvchining saqlangan ovoz namunasi bilan
+async function convertCoverSeedVC(inputBuf, uid, voice, choice) {
+  const sample = await voiceSampleGet(uid, voice);
+  if (!sample) throw Object.assign(new Error('voice_sample_missing'), { code: 'nosample' });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'svc-'));
+  try {
+    const inFile = path.join(dir, 'qoshiq.mp3');
+    fs.writeFileSync(inFile, inputBuf);
+    const outBase = path.join(dir, 'natija');
+    const mix = choice !== 1;
+    const res = await seedvcRequest({
+      cmd: 'convert',
+      input: inFile,
+      target: sample,
+      out_base: outBase,
+      mix,
+      vocal_only: false,
+      steps: SEEDVC_STEPS,
+    });
+    const voiceBuf = fs.existsSync(res.voice) ? fs.readFileSync(res.voice) : null;
+    const mixBuf = res.mix && fs.existsSync(res.mix) ? fs.readFileSync(res.mix) : null;
+    if (!voiceBuf && !mixBuf) throw Object.assign(new Error('empty'), { code: 'vocal' });
+    return { voiceBuf, mixBuf };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function coverConvert(uid, buf, voice, choice) {
+  const useSeed = SEEDVC_ENABLED && voice && voice.sample;
+  if (useSeed) {
+    try {
+      return await convertCoverSeedVC(buf, uid, voice, choice);
+    } catch (e) {
+      // Namuna topilmadi yoki Seed-VC ishlamadi: eski ElevenLabs mavjud bo'lsa, o'shanga o'tamiz
+      console.error('Seed-VC cover xato:', e.message);
+      if (e.code === 'seedvc' && !/tugadi/i.test(e.message)) seedvcStop();
+      if (e.code === 'nosample') {
+        if (!ELEVEN_KEY) throw e;
+      } else if (!ELEVEN_KEY) {
+        throw Object.assign(e, { code: e.code || 'seedvc' });
+      }
+    }
+  }
+  if (!ELEVEN_KEY) throw Object.assign(new Error('eleven_missing'), { code: 'nosample' });
+  return await convertCoverFull(buf, voice.id, choice !== 1);
 }
 
 // Hisob raqami va pul tushirish
@@ -745,7 +949,18 @@ async function handleCloneMedia(msg, chatId) {
   try {
     const buf = await downloadTelegramFile(bot, a.file_id);
     const voiceId = await elevenAddVoice(buf, a.mime_type || 'audio/ogg', `user-${chatId}-${Date.now()}`);
-    pendingClone.set(chatId, { voiceId, t: Date.now() });
+    // Asl ovoz namunasini saqlaymiz: Seed-VC cover shu namunadan foydalanadi
+    let sampleRel = null;
+    try {
+      sampleRel = voiceSampleRel(chatId, voiceId);
+      if (sampleRel) {
+        voiceSampleSaveLocal(sampleRel, buf);
+        voiceSampleSaveCloud(sampleRel, buf);
+      }
+    } catch (e) {
+      console.error('Ovoz namunasi xato:', e.message);
+    }
+    pendingClone.set(chatId, { voiceId, t: Date.now(), sample: sampleRel });
     mode.set(chatId, 'clone_name');
     if (wait) await bot.deleteMessage(chatId, wait.message_id).catch(() => {});
     await bot.sendMessage(
@@ -791,6 +1006,7 @@ function coverErrorText(e) {
   if (code === 'copyright') return "⚠️ Bu qo'shiq mualliflik huquqi bilan himoyalangan. ElevenLabs bunday qo'shiqni qabul qilmaydi. Boshqa qo'shiq sinab ko'ring.";
   if (code === 'auth') return "Ovoz almashtirish ruxsati yo'q. ElevenLabs API kalitida voice changer ruxsati bo'lsin.";
   if (code === 'vocal') return "Qo'shiqdagi vokalni ajratib bo'lmadi. Qayta urinib ko'ring.";
+  if (code === 'nosample') return "Ovoz namunasi topilmadi. «Mening ovozlarim» bo'limida ovozingizni qaytadan qo'shing.";
   if (/juda katta/i.test(s)) return `Audio fayl juda katta. ${COVER_MAX_MB} MB dan kichik MP3 yuboring.`;
   if (/quota_exceeded/i.test(s)) return "⚠️ Ovoz almashtirish xizmatining limiti tugagan. Limit yangilangach yana ishlaydi.";
   if (/copyrighted_material_detected|contains copyrighted/i.test(s)) return "⚠️ Bu qo'shiq mualliflik huquqi bilan himoyalangan. ElevenLabs bunday qo'shiqni qabul qilmaydi. Boshqa qo'shiq sinab ko'ring.";
@@ -1112,7 +1328,7 @@ async function processCoverChoice(chatId, p, choice, refund) {
     .sendMessage(chatId, '⏳ Qo\'shiq qayta ishlanmoqda: vokal ajratilmoqda va ovoz almashtirilmoqda. Bu bir necha daqiqa vaqt olishi mumkin...')
     .catch(() => null);
   try {
-    const { voiceBuf, mixBuf } = await convertCoverFull(p.buf, voice.id, choice !== 1);
+    const { voiceBuf, mixBuf } = await coverConvert(uid, p.buf, voice, choice);
     const safeVoice = String(voice.name || 'ovoz').replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 30) || 'ovoz';
     const title = `Ovoz almashtirilgan qo'shiq (${voice.name})`.slice(0, 64);
     if (wait) await bot.deleteMessage(chatId, wait.message_id).catch(() => {});
@@ -3909,7 +4125,12 @@ function applyData(d) {
     if (!id || !Array.isArray(arr)) continue;
     const list = arr
       .filter((v) => v && v.id)
-      .map((v) => ({ id: String(v.id), name: cleanVoiceName(v.name) || 'Ovoz', t: Number(v.t) || Date.now() }));
+      .map((v) => ({
+        id: String(v.id),
+        name: cleanVoiceName(v.name) || 'Ovoz',
+        t: Number(v.t) || Date.now(),
+        sample: v.sample && /^voice-samples\/[A-Za-z0-9_.-]+$/.test(String(v.sample)) ? String(v.sample) : null,
+      }));
     if (list.length) clonedVoices.set(id, list);
   }
   for (const [k, v] of Object.entries(d.cloneSel || {})) {
@@ -7359,11 +7580,13 @@ async function handlePdfNameInput(chatId, rawName) {
 }
 
 process.on('SIGTERM', () => {
+  seedvcStop();
   saveLocal();
   ghPush().catch(() => {}).finally(() => process.exit(0));
   setTimeout(() => process.exit(0), 2500).unref();
 });
 process.on('SIGINT', () => {
+  seedvcStop();
   saveLocal();
   ghPush().catch(() => {}).finally(() => process.exit(0));
   setTimeout(() => process.exit(0), 2500).unref();
@@ -7584,7 +7807,7 @@ bot.on('message', async (msg) => {
       await bot.sendMessage(chatId, 'Bu nom band. Boshqa nom yozing:', cloneNameKeyboard());
       return;
     }
-    list.push({ id: p.voiceId, name, t: Date.now() });
+    list.push({ id: p.voiceId, name, t: Date.now(), sample: p.sample || null });
     clonedVoices.set(chatId, list);
     cloneSel.set(chatId, p.voiceId);
     pendingClone.delete(chatId);
@@ -7618,6 +7841,10 @@ bot.on('message', async (msg) => {
         clonedVoices.set(chatId, list);
         saveData();
         await elevenDeleteVoice(v.id);
+        if (v.sample) {
+          voiceSampleDeleteLocal(v.sample);
+          voiceSampleDeleteCloud(v.sample).catch(() => {});
+        }
         await bot.sendMessage(chatId, `🗑 «${v.name}» o'chirildi.`);
       }
       await showVoicesMenu(chatId);
