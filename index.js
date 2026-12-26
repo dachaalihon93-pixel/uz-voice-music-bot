@@ -3597,6 +3597,7 @@ const BTN_ADMIN = '🛠 Admin';
 const BTN_USERS = '👥 Foydalanuvchilar';
 const BTN_STATS = '📊 Statistika';
 const BTN_USAGE = '📈 Xizmatlar statistikasi';
+const BTN_LIMITS = '📊 Limitlar';
 // Admin panel tugmalari matni (eski klaviaturadan bosilganda ham musiqa qidiruviga ketmasligi uchun)
 const ADMIN_BUTTONS = [];
 function isAdminButtonText(t) {
@@ -3623,6 +3624,7 @@ const PERMS = [
   { id: 'payment', label: '💳 To\'lov sozlamalari' },
   { id: 'voicecover', label: '🎵 Ovoz almashtirish bepul' },
   { id: 'accountops', label: '🏦 Hisob raqam bilan ishlash' },
+  { id: 'limits', label: '📊 Limitlar (Render va ElevenLabs)' },
 ];
 const ALL_PERMS = Object.fromEntries(PERMS.map((p) => [p.id, true]));
 
@@ -4443,13 +4445,14 @@ function settingsKeyboardFor(chatId) {
   return kb(rows);
 }
 
-ADMIN_BUTTONS.push(BTN_USERS, BTN_STATS, BTN_USAGE, BTN_PERMS, BTN_MSG, BTN_BCAST, BTN_MAND, BTN_PAYSET, BTN_ACC_TOOL, ...OLD_PAY_BUTTONS);
+ADMIN_BUTTONS.push(BTN_USERS, BTN_STATS, BTN_USAGE, BTN_LIMITS, BTN_PERMS, BTN_MSG, BTN_BCAST, BTN_MAND, BTN_PAYSET, BTN_ACC_TOOL, ...OLD_PAY_BUTTONS);
 
 function adminKeyboardFor(chatId) {
   const rows = [];
   if (hasPerm(chatId, 'users')) rows.push([{ text: BTN_USERS }]);
   if (hasPerm(chatId, 'stats')) rows.push([{ text: BTN_STATS }]);
   if (hasPerm(chatId, 'stats')) rows.push([{ text: BTN_USAGE }]);
+  if (hasPerm(chatId, 'limits')) rows.push([{ text: BTN_LIMITS }]);
   if (hasPerm(chatId, 'permissions')) rows.push([{ text: BTN_PERMS }]);
   const comm = [];
   if (hasPerm(chatId, 'message')) comm.push({ text: BTN_MSG });
@@ -4486,6 +4489,211 @@ async function showPaySettings(chatId, notice) {
         [{ text: '🎵 Ovoz almashtirish narxi', callback_data: 'apaycover:0' }],
       ],
     },
+  });
+}
+
+// ---------- Limitlar: Render va ElevenLabs statistikasi ----------
+const RENDER_API_KEY = process.env.RENDER_API_KEY || '';
+const RENDER_SERVICE_ID = process.env.RENDER_SERVICE_ID || 'srv-dci5a7kipgvc73c0ptog';
+const RENDER_FREE_HOURS = 750; // Render Free: oyiga 750 instans soat (ish maydoni bo'yicha)
+const RENDER_FREE_BW_GB = 5; // Render Hobby: oyiga 5 GB tashqi trafik
+const RENDER_FREE_CPU = 0.1; // Free instans: 0.1 CPU
+const RENDER_FREE_RAM_MB = 512; // Free instans: 512 MB xotira
+let limitsCache = null; // { t, text, rows }
+
+function spNum(n) {
+  const x = Math.round(Number(n) || 0);
+  return String(x).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+}
+
+async function limitsJson(url, headers) {
+  const res = await fetch(url, { headers, signal: AbortSignal.timeout(15000) });
+  const txt = await res.text();
+  let data = null;
+  try {
+    data = JSON.parse(txt);
+  } catch {}
+  if (!res.ok) {
+    const err = new Error(`HTTP ${res.status}`);
+    err.status = res.status;
+    err.data = data;
+    err.body = txt;
+    throw err;
+  }
+  return data;
+}
+
+function limitsTierName(t) {
+  const s = String(t || '').trim();
+  if (!s) return '—';
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+function tashkentMonthStartMs() {
+  const d = new Date(Date.now() + 5 * 3600 * 1000);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1) - 5 * 3600 * 1000;
+}
+function tashkentNextMonthMs() {
+  const d = new Date(Date.now() + 5 * 3600 * 1000);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1) - 5 * 3600 * 1000;
+}
+
+async function elevenSubscriptionInfo() {
+  if (!ELEVEN_KEY) return { ok: false, msg: '❌ Kalit sozlanmagan (ELEVENLABS_API_KEY).' };
+  try {
+    const data = await limitsJson('https://api.elevenlabs.io/v1/user/subscription', { 'xi-api-key': ELEVEN_KEY });
+    return { ok: true, data };
+  } catch (e) {
+    const code = elevenErrorCode(e.body || '', e.status || 0);
+    if (code === 'auth') return { ok: false, msg: "❌ ElevenLabs kaliti noto'g'ri yoki user_read ruxsati yo'q." };
+    if (code === 'quota') return { ok: false, msg: '❌ ElevenLabs limiti tugagan.' };
+    return { ok: false, msg: `❌ ElevenLabs ma'lumotini olib bo'lmadi (${e.message}).` };
+  }
+}
+
+function elevenLimitsLines(sub) {
+  const lines = ['🔊 ElevenLabs:'];
+  if (!sub.ok) {
+    lines.push(sub.msg);
+    return lines;
+  }
+  const used = Number(sub.data.character_count) || 0;
+  const limit = Number(sub.data.character_limit) || 0;
+  const left = Math.max(0, limit - used);
+  const pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+  const reset = Number(sub.data.next_character_count_reset_unix) || 0;
+  lines.push(
+    `💎 Tarif: ${limitsTierName(sub.data.tier)} (oylik)`,
+    `📝 Ishlatilgan: ${spNum(used)} / ${spNum(limit)} kredit`,
+    `✅ Qolgan: ${spNum(left)} kredit`,
+    `📊 Bandlik: ${pct}%`,
+    `🔄 Limit yangilanadi: ${reset ? fmtUz(reset * 1000) : '—'}`
+  );
+  if (sub.data.status && sub.data.status !== 'active') lines.push(`⚠️ Holat: ${sub.data.status}`);
+  return lines;
+}
+
+function renderMetricLast(series, maxAgeMs) {
+  const now = Date.now();
+  const vals = [];
+  for (const s of series || []) {
+    const arr = s.values || [];
+    const v = arr[arr.length - 1];
+    if (!v) continue;
+    const t = Date.parse(v.timestamp);
+    if (maxAgeMs && now - t > maxAgeMs) continue;
+    const x = Number(v.value);
+    if (Number.isFinite(x)) vals.push(x);
+  }
+  return vals;
+}
+
+async function renderLimitsLines() {
+  const lines = ['☁️ Render:'];
+  if (!RENDER_API_KEY) {
+    lines.push('❌ Render kaliti sozlanmagan (RENDER_API_KEY).');
+    return lines;
+  }
+  const rh = { Authorization: `Bearer ${RENDER_API_KEY}`, Accept: 'application/json' };
+  const base = 'https://api.render.com/v1';
+  const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  let svc;
+  try {
+    svc = await limitsJson(`${base}/services/${RENDER_SERVICE_ID}`, rh);
+  } catch (e) {
+    lines.push(`❌ Render ma'lumotini olib bo'lmadi (${e.message}).`);
+    return lines;
+  }
+  const det = svc.serviceDetails || {};
+  const plan = det.plan || svc.plan || '—';
+  const suspended = svc.suspended && svc.suspended !== 'not_suspended';
+  lines.push(
+    `📦 Xizmat: ${svc.name || RENDER_SERVICE_ID}`,
+    `💎 Tarif: ${plan === 'free' ? 'Free (Hobby)' : limitsTierName(plan)}`,
+    suspended ? '🔴 Holat: to\'xtatilgan' : '🟢 Holat: ishlamoqda'
+  );
+  try {
+    const dl = await limitsJson(`${base}/services/${RENDER_SERVICE_ID}/deploys?limit=1`, rh);
+    const dep = dl && dl[0] && dl[0].deploy;
+    if (dep) {
+      const t = Date.parse(dep.finishedAt || dep.updatedAt || dep.createdAt);
+      lines.push(`🚀 Oxirgi deploy: ${t ? fmtUz(t) : '—'} — ${dep.status || '—'}`);
+    }
+  } catch { /* muhim emas */ }
+  const now = Date.now();
+  const mStart = tashkentMonthStartMs();
+  try {
+    const qs = new URLSearchParams({
+      resource: RENDER_SERVICE_ID,
+      startTime: iso(mStart),
+      endTime: iso(now),
+      resolutionSeconds: '3600',
+    });
+    const bw = await limitsJson(`${base}/metrics/bandwidth?${qs}`, rh);
+    let mb = 0;
+    for (const s of bw || []) for (const v of s.values || []) mb += Number(v.value) || 0;
+    lines.push(`🌐 Trafik (oy): ${(mb / 1024).toFixed(2)} / ${RENDER_FREE_BW_GB} GB`);
+  } catch {
+    lines.push("🌐 Trafik: ma'lumot yo'q");
+  }
+  try {
+    const qs = new URLSearchParams({
+      resource: RENDER_SERVICE_ID,
+      startTime: iso(now - 600000),
+      endTime: iso(now),
+      resolutionSeconds: '60',
+    });
+    const cpu = renderMetricLast(await limitsJson(`${base}/metrics/cpu?${qs}`, rh), 15 * 60 * 1000);
+    if (cpu.length) {
+      const avg = cpu.reduce((a, b) => a + b, 0) / cpu.length;
+      lines.push(`⚙️ CPU: ${(avg * 100).toFixed(1)}% (limit ${RENDER_FREE_CPU} CPU)`);
+    }
+    const mem = renderMetricLast(await limitsJson(`${base}/metrics/memory?${qs}`, rh), 15 * 60 * 1000);
+    if (mem.length) {
+      lines.push(`🧠 Xotira: ${Math.round(Math.max(...mem) / 1048576)} MB / ${RENDER_FREE_RAM_MB} MB`);
+    }
+  } catch { /* muhim emas */ }
+  try {
+    const all = await limitsJson(`${base}/services?limit=50`, rh);
+    let hours = 0;
+    let cnt = 0;
+    for (const item of all || []) {
+      const s = item.service || item;
+      const sd = s.serviceDetails || {};
+      if (s.type !== 'web_service' || sd.plan !== 'free') continue;
+      if (s.suspended && s.suspended !== 'not_suspended') continue;
+      cnt += 1;
+      const from = Math.max(mStart, Date.parse(s.createdAt) || mStart);
+      if (now > from) hours += (now - from) / 3600000;
+    }
+    lines.push(`⏱ Instans soatlar (taxminiy): ~${Math.round(hours)} / ${RENDER_FREE_HOURS} soat`);
+    if (cnt > 1) lines.push(`ℹ️ Free xizmatlar soni: ${cnt} ta (soatlar bo'linadi)`);
+    lines.push(`📅 Oylik limit yangilanadi: ${fmtUz(tashkentNextMonthMs())}`);
+  } catch { /* muhim emas */ }
+  return lines;
+}
+
+async function limitsContent(force) {
+  if (!force && limitsCache && Date.now() - limitsCache.t < 60 * 1000) {
+    return { text: limitsCache.text, rows: limitsCache.rows };
+  }
+  const [sub, rLines] = await Promise.all([elevenSubscriptionInfo(), renderLimitsLines()]);
+  const eLines = elevenLimitsLines(sub);
+  const text =
+    `📊 Limitlar\n🕒 Yangilangan: ${fmtUz(Date.now())}\n\n` + eLines.join('\n') + '\n\n' + rLines.join('\n');
+  const rows = [
+    [{ text: '🔄 Yangilash', callback_data: 'lim:0' }],
+    [{ text: BTN_BACK, callback_data: 'limb' }],
+  ];
+  limitsCache = { t: Date.now(), text, rows };
+  return { text, rows };
+}
+
+async function showLimitsPanel(chatId, notice) {
+  mode.set(chatId, 'admin');
+  const c = await limitsContent();
+  await bot.sendMessage(chatId, (notice ? notice + '\n\n' : '') + c.text, {
+    reply_markup: { inline_keyboard: c.rows },
   });
 }
 
@@ -4931,7 +5139,7 @@ function permsScreenContent(targetId, page, idx, viewerId) {
   let text =
     `🛡 ${u ? userLabel(u) : targetId} — admin ruxsatlari\n\n` +
     '✅ belgilangan ruxsatlar amal qiladi. Ruxsatni yoqish yoki o\'chirish uchun ustiga bosing:';
-  const list = PERMS.filter((p) => (p.id !== 'voicecover' && p.id !== 'accountops') || isSuper(viewerId));
+  const list = PERMS.filter((p) => (p.id !== 'voicecover' && p.id !== 'accountops' && p.id !== 'limits') || isSuper(viewerId));
   const rows = list.map((p) => [
     { text: `${a.perms[p.id] ? CHECK : ''}${p.label}`, callback_data: `aup:${targetId}:${p.id}:${page}:${idx}` },
   ]);
@@ -5648,6 +5856,11 @@ async function handleAdminInput(msg, chatId, raw, text) {
         await bot.sendMessage(chatId, c.text, { reply_markup: { inline_keyboard: c.rows } });
         return true;
       }
+      if (raw === BTN_LIMITS) {
+        if (!hasPerm(chatId, 'limits')) { await bot.sendMessage(chatId, NO_PERM_TEXT); return true; }
+        await showLimitsPanel(chatId);
+        return true;
+      }
       if (raw === BTN_PERMS) {
         if (!hasPerm(chatId, 'permissions')) { await bot.sendMessage(chatId, NO_PERM_TEXT); return true; }
         await sendAdminsPermList(chatId);
@@ -5899,12 +6112,25 @@ async function handleAdminCallback(chatId, data, msg, answer) {
       })
       .catch(() => {});
   };
-  const adminTypes = ['aul', 'aus', 'aums', 'aum', 'aub', 'aua', 'aue', 'aur', 'aurx', 'apv', 'aup', 'apaycard', 'apaypack', 'apaypdel', 'apaycover', 'ast', 'astb', 'astu', 'asv', 'afsp', 'afsu', 'afsd', 'mcok', 'mcno', 'mcd', 'mcy', 'mcdelno', 'anoop', 'ttpok', 'ttprej', 'cvok', 'cvrej', 'depok', 'deprej', 'accadm_ask', 'accadm_add', 'accadm_blk', 'accadm_wd'];
+  const adminTypes = ['aul', 'aus', 'aums', 'aum', 'aub', 'aua', 'aue', 'aur', 'aurx', 'apv', 'aup', 'apaycard', 'apaypack', 'apaypdel', 'apaycover', 'ast', 'astb', 'astu', 'asv', 'afsp', 'afsu', 'afsd', 'mcok', 'mcno', 'mcd', 'mcy', 'mcdelno', 'anoop', 'ttpok', 'ttprej', 'cvok', 'cvrej', 'depok', 'deprej', 'accadm_ask', 'accadm_add', 'accadm_blk', 'accadm_wd', 'lim', 'limb'];
   if (!adminTypes.includes(type)) return false;
   if (type === 'anoop') { await answer(); return true; }
   const needPerm = (perm) => !hasPerm(chatId, perm);
 
   try {
+    if (type === 'limb') {
+      if (needPerm('limits')) { await answer({ text: NO_PERM_TEXT }); return true; }
+      await answer();
+      await showAdminPanel(chatId);
+      return true;
+    }
+    if (type === 'lim') {
+      if (needPerm('limits')) { await answer({ text: NO_PERM_TEXT }); return true; }
+      await answer({ text: 'Yangilanmoqda...' });
+      const c = await limitsContent(true);
+      await edit(c.text, c.rows);
+      return true;
+    }
     if (type === 'accadm_ask') {
       if (needPerm('accountops')) { await answer({ text: NO_PERM_TEXT }); return true; }
       await answer();
@@ -6327,7 +6553,7 @@ async function handleAdminCallback(chatId, data, msg, answer) {
           toast = 'Adminlikdan bo\'shatildi';
         } else {
           blockedUsers.delete(u.id);
-          admins.set(u.id, { perms: { ...ALL_PERMS, voicecover: false, accountops: false } });
+          admins.set(u.id, { perms: { ...ALL_PERMS, voicecover: false, accountops: false, limits: false } });
           notice = '🛡 Foydalanuvchi admin etib tayinlandi. Unga admin tugmasi ko\'rinadi.';
           toast = 'Admin etib tayinlandi';
         }
@@ -6388,7 +6614,7 @@ async function handleAdminCallback(chatId, data, msg, answer) {
       const idx = parts[4];
       const a = admins.get(targetId);
       if (!a || !PERMS.some((p) => p.id === perm)) { await answer({ text: 'Ruxsat topilmadi.' }); return true; }
-      if ((perm === 'voicecover' || perm === 'accountops') && !isSuper(chatId)) {
+      if ((perm === 'voicecover' || perm === 'accountops' || perm === 'limits') && !isSuper(chatId)) {
         await answer({ text: 'Bu ruxsatni faqat bosh admin bera oladi.' });
         return true;
       }
