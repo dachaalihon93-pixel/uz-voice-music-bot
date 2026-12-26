@@ -137,6 +137,13 @@ const SEEDVC_PY = process.env.SEEDVC_PYTHON || 'python3';
 const SEEDVC_SCRIPT = path.join(__dirname, 'seedvc_cover.py');
 const SEEDVC_STEPS = Math.max(1, Math.min(100, Math.floor(Number(process.env.SEEDVC_STEPS) || 25)));
 const SEEDVC_TIMEOUT_MS = Math.max(60000, Number(process.env.SEEDVC_TIMEOUT_SEC) || 3600) * 1000;
+// Masofaviy Seed-VC: Render 512 MB da model sig'magani uchun qo'shiq GitHub Actions
+// runnerida (bepul) qayta ishlanadi. Yoqish: SEEDVC_GH_ENABLE=1 muhit o'zgaruvchisi.
+const SEEDVC_GH_ENABLED = /^(1|true|yes)$/i.test(process.env.SEEDVC_GH_ENABLE || '');
+const SEEDVC_GH_REPO = process.env.SEEDVC_GH_REPO || 'dachaalihon93-pixel/uz-voice-music-bot';
+const SEEDVC_GH_WORKFLOW = process.env.SEEDVC_GH_WORKFLOW || 'seedvc.yml';
+const SEEDVC_PUBLIC_URL = String(process.env.RENDER_EXTERNAL_URL || 'https://uz-voice-music-bot.onrender.com').replace(/\/+$/, '');
+const seedvcGhJobs = new Map(); // jobId -> GitHub Actions ishi holati
 const VOICE_SAMPLES_DIR = path.join(__dirname, 'voice-samples');
 
 function voiceSampleRel(uid, voiceId) {
@@ -215,6 +222,7 @@ let seedvcReqSeq = 0;
 const seedvcWaiters = new Map();
 
 const SEEDVC_STAGE_TEXT = {
+  queued: 'Navbatda kutilmoqda...',
   separate: 'Vokal ajratilmoqda...',
   features: 'Ovoz tahlil qilinmoqda...',
   synth: 'Yangi ovoz yaratilmoqda...',
@@ -296,21 +304,147 @@ function seedvcStop() {
   seedvcProc = null;
 }
 
+// GitHub Actions ishchisi bot bilan shu HTTP yo'llar orqali gaplashadi (bir martalik token bilan):
+//   POST /seedvc/job/input     — qo'shiq va ovoz namunasini oladi
+//   POST /seedvc/job/progress  — jarayon foizini yuboradi
+//   POST /seedvc/job/result    — tayyor MP3 larni qaytaradi
+function seedvcGhReady() {
+  return SEEDVC_GH_ENABLED && !!GH_DATA_TOKEN;
+}
+
+async function seedvcGhHandleHttp(req, res, p) {
+  const jid = String(req.headers['x-seedvc-job'] || '');
+  const tok = String(req.headers['x-seedvc-token'] || '');
+  const job = seedvcGhJobs.get(jid);
+  if (!job || !tok) return webJson(res, 404, { ok: false });
+  const a = Buffer.from(tok);
+  const b = Buffer.from(job.token);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return webJson(res, 403, { ok: false });
+  if (Date.now() > job.expires) return webJson(res, 410, { ok: false });
+  try {
+    if (p === '/seedvc/job/input' && req.method === 'POST') {
+      return webJson(res, 200, {
+        ok: true,
+        input: job.input.toString('base64'),
+        target: job.target.toString('base64'),
+        target_name: job.targetName,
+      });
+    }
+    if (p === '/seedvc/job/progress' && req.method === 'POST') {
+      const body = await webJsonBody(req, 10000);
+      const pct = Math.max(0, Math.min(100, Math.floor(Number(body.progress) || 0)));
+      if (pct >= job.progress) {
+        job.progress = pct;
+        if (body.stage) job.stage = String(body.stage).slice(0, 40);
+      }
+      if (job.status === 'dispatched') job.status = 'running';
+      return webJson(res, 200, { ok: true });
+    }
+    if (p === '/seedvc/job/result' && req.method === 'POST') {
+      const body = await webJsonBody(req, 80 * 1024 * 1024);
+      if (body.error) {
+        job.status = 'error';
+        job.message = String(body.message || 'Seed-VC xato').slice(0, 300);
+      } else {
+        job.voiceBuf = body.voice ? Buffer.from(String(body.voice), 'base64') : null;
+        job.mixBuf = body.mix ? Buffer.from(String(body.mix), 'base64') : null;
+        if (!job.voiceBuf && !job.mixBuf) {
+          job.status = 'error';
+          job.message = "Natija bo'sh";
+        } else {
+          job.status = 'done';
+        }
+      }
+      return webJson(res, 200, { ok: true });
+    }
+    return webJson(res, 404, { ok: false });
+  } catch (e) {
+    return webJson(res, 500, { ok: false, message: e.message });
+  }
+}
+
+// Seed-VC ni GitHub Actions orqali ishga tushirib, natijani kutadi
+async function convertCoverSeedVCRemote(inputBuf, sample, mix, prog) {
+  const deadline = Date.now() + SEEDVC_TIMEOUT_MS;
+  const id = randomBytes(10).toString('hex');
+  const token = randomBytes(24).toString('hex');
+  const targetName = path.basename(sample);
+  const job = {
+    token, status: 'dispatched', progress: 0, stage: 'queued',
+    input: inputBuf, target: fs.readFileSync(sample), targetName, mix,
+    voiceBuf: null, mixBuf: null, message: '', created: Date.now(),
+    expires: Date.now() + Math.max(SEEDVC_TIMEOUT_MS, 60 * 60 * 1000),
+  };
+  seedvcGhJobs.set(id, job);
+  try {
+    const disp = await fetch(`https://api.github.com/repos/${SEEDVC_GH_REPO}/actions/workflows/${encodeURIComponent(SEEDVC_GH_WORKFLOW)}/dispatches`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${GH_DATA_TOKEN}`,
+        Accept: 'application/vnd.github+json',
+        'Content-Type': 'application/json',
+        'User-Agent': 'uz-voice-bot',
+      },
+      body: JSON.stringify({
+        ref: 'main',
+        inputs: {
+          job_id: id, token, base_url: SEEDVC_PUBLIC_URL,
+          mix: mix ? '1' : '0', steps: String(SEEDVC_STEPS),
+        },
+      }),
+      signal: AbortSignal.timeout(30000),
+    });
+    if (!disp.ok) {
+      throw Object.assign(new Error(`GitHub Actions xato (${disp.status})`), { code: 'seedvc', fatal: true });
+    }
+  } catch (e) {
+    seedvcGhJobs.delete(id);
+    if (e && e.fatal) throw e;
+    throw Object.assign(new Error('GitHub Actions bilan aloqa yo\'q'), { code: 'seedvc' });
+  }
+  let lastPct = -1;
+  try {
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 2000));
+      if (job.status === 'dispatched' || job.status === 'running') {
+        if (job.progress !== lastPct) {
+          lastPct = job.progress;
+          prog(job.progress, job.stage);
+        }
+        // 20 daqiqa ichida ishchi javob bermasa — navbat yoki ishga tushmadi
+        if (job.status === 'dispatched' && !job.progress && Date.now() - job.created > 20 * 60 * 1000) {
+          throw Object.assign(new Error('Seed-VC ishga tushmadi (vaqt tugadi)'), { code: 'seedvc', fatal: true });
+        }
+        continue;
+      }
+      if (job.status === 'done') {
+        if (!job.voiceBuf && !job.mixBuf) throw Object.assign(new Error('empty'), { code: 'vocal', fatal: true });
+        return { voiceBuf: job.voiceBuf, mixBuf: job.mixBuf };
+      }
+      throw Object.assign(new Error(job.message || 'Seed-VC xato'), { code: 'seedvc', fatal: true });
+    }
+    throw Object.assign(new Error('Seed-VC vaqt tugadi'), { code: 'seedvc', fatal: true });
+  } finally {
+    seedvcGhJobs.delete(id);
+  }
+}
+
 // Seed-VC orqali qo'shiqni cover qilish: foydalanuvchining saqlangan ovoz namunasi bilan
 async function convertCoverSeedVC(inputBuf, uid, voice, choice, onProgress = null) {
   const sample = await voiceSampleGet(uid, voice);
   if (!sample) throw Object.assign(new Error('voice_sample_missing'), { code: 'nosample' });
+  const mix = choice !== 1;
+  const prog = (pct, stage) => {
+    if (!onProgress) return;
+    try { onProgress(0.05 + Math.min(1, Math.max(0, Number(pct) / 100)) * 0.82, SEEDVC_STAGE_TEXT[stage] || 'Ovoz almashtirilmoqda...'); } catch { /* muhim emas */ }
+  };
+  if (onProgress) { try { onProgress(0.04, 'Ovoz tayyorlanmoqda...'); } catch { /* muhim emas */ } }
+  if (seedvcGhReady()) return await convertCoverSeedVCRemote(inputBuf, sample, mix, prog);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'svc-'));
   try {
     const inFile = path.join(dir, 'qoshiq.mp3');
     fs.writeFileSync(inFile, inputBuf);
     const outBase = path.join(dir, 'natija');
-    const mix = choice !== 1;
-    const prog = (pct, stage) => {
-      if (!onProgress) return;
-      try { onProgress(0.05 + Math.min(1, Math.max(0, Number(pct) / 100)) * 0.82, SEEDVC_STAGE_TEXT[stage] || 'Ovoz almashtirilmoqda...'); } catch { /* muhim emas */ }
-    };
-    if (onProgress) { try { onProgress(0.04, 'Ovoz tayyorlanmoqda...'); } catch { /* muhim emas */ } }
     const res = await seedvcRequest({
       cmd: 'convert',
       input: inFile,
@@ -330,7 +464,7 @@ async function convertCoverSeedVC(inputBuf, uid, voice, choice, onProgress = nul
 }
 
 async function coverConvert(uid, buf, voice, choice, onProgress = null) {
-  const useSeed = SEEDVC_ENABLED && voice && voice.sample;
+  const useSeed = (SEEDVC_ENABLED || seedvcGhReady()) && voice && voice.sample;
   if (useSeed) {
     try {
       return await convertCoverSeedVC(buf, uid, voice, choice, onProgress);
@@ -10516,6 +10650,10 @@ async function webHandleRequest(req, res) {
   }
   const p = url.pathname;
   try {
+    if (p.startsWith('/seedvc/job/')) {
+      await seedvcGhHandleHttp(req, res, p);
+      return;
+    }
     if (p.startsWith('/api/app/')) {
       await webHandleApi(req, res, url);
       return;
