@@ -3637,6 +3637,9 @@ const ALL_PERMS = Object.fromEntries(PERMS.map((p) => [p.id, true]));
 const users = new Map(); // id -> { id, first_name, username, firstSeen, lastSeen }
 const blockedUsers = new Set();
 const admins = new Map(); // id -> { perms: { users: true, ... } }
+// Admindan xabar tizimi: adminlarga yuborilgan xabarlar (masalan, yangi ruxsat berilganda)
+const adminNotices = new Map(); // uid -> [{ t, kind, title, text, read }]
+const ADMIN_NOTICES_MAX = 50;
 const exemptUsers = new Set();
 const channels = []; // { ref, link, title }
 const subscribedOnce = new Set();
@@ -3821,6 +3824,21 @@ function applyData(d) {
     const perms = v && v.perms ? { ...v.perms } : {};
     admins.set(id, { perms: { ...(cur ? cur.perms : {}), ...perms } });
   }
+  for (const [k, arr] of Object.entries(d.adminNotices || {})) {
+    const id = Number(k);
+    if (!id || !Array.isArray(arr)) continue;
+    const list = arr
+      .filter((n) => n && n.t)
+      .map((n) => ({
+        t: Number(n.t),
+        kind: String(n.kind || 'info'),
+        title: String(n.title || 'Admindan xabar'),
+        text: String(n.text || ''),
+        read: !!n.read,
+      }))
+      .slice(-ADMIN_NOTICES_MAX);
+    if (list.length) adminNotices.set(id, list);
+  }
   for (const id of d.exempt || []) exemptUsers.add(Number(id));
   for (const c of d.channels || []) {
     if (c && c.ref && !channels.some((x) => x.ref.toLowerCase() === c.ref.toLowerCase())) channels.push(c);
@@ -3951,6 +3969,7 @@ function dataObject() {
     users: Object.fromEntries(users),
     blocked: [...blockedUsers],
     admins: Object.fromEntries(admins),
+    adminNotices: Object.fromEntries(adminNotices),
     exempt: [...exemptUsers],
     channels,
     subscribedOnce: [...subscribedOnce],
@@ -4441,6 +4460,82 @@ function hasPerm(id, perm) {
 }
 const isBlocked = (id) => blockedUsers.has(Number(id));
 const isExempt = (id) => isSuper(id) || admins.has(Number(id)) || exemptUsers.has(Number(id));
+
+// ---------- Admindan xabar: adminlarga bildirishnoma ----------
+const ADMIN_PERMS_SUPER_ONLY = ['voicecover', 'accountops', 'limits'];
+const ADMIN_PERM_HINTS = {
+  users: "Mini App → 🛠 Admin → 👥 Foydalanuvchilar: foydalanuvchilarni ko'rish, bloklash, admin etib tayinlash va majburiy obunadan xalos qilish.",
+  stats: "Mini App → 🛠 Admin → 📊 Statistika va 📈 Xizmatlar: foydalanuvchilar, matnlar va xizmatlar tarixini ko'rish.",
+  permissions: "Mini App → 🛠 Admin → 🛡 Admin ruxsatlari: adminlar ruxsatlarini ko'rish va o'zgartirish.",
+  message: 'Mini App → 🛠 Admin → ✉️ Xabar yozish: foydalanuvchiga xabar yuborish.',
+  broadcast: "Mini App → 🛠 Admin → 📢 Barchaga e'lon: barcha foydalanuvchilarga e'lon yuborish.",
+  mandatory: "Mini App → 🛠 Admin → 📌 Majburiy obunalar: kanal qo'shish va o'chirish.",
+  payment: "Mini App → 🛠 Admin → 💳 To'lov sozlamalari: to'lov kartasi, TTS paketlari va ovoz almashtirish narxini boshqarish.",
+  voicecover: "Ovoz almashtirish sizga bepul (cheksiz).",
+  accountops: "Mini App → 🛠 Admin → 🔎 Hisob raqam orqali: hisob raqamini topish, pul o'tkazish, bloklash va yechish.",
+  limits: "Mini App → 🛠 Admin → 📊 Limitlar: Render va ElevenLabs limitlarini ko'rish.",
+};
+
+function addAdminNotice(uid, kind, title, text) {
+  uid = Number(uid);
+  if (!uid) return null;
+  const arr = adminNotices.get(uid) || [];
+  const item = {
+    t: Date.now(),
+    kind: String(kind || 'info'),
+    title: String(title || 'Admindan xabar'),
+    text: String(text || ''),
+    read: false,
+  };
+  arr.push(item);
+  if (arr.length > ADMIN_NOTICES_MAX) arr.splice(0, arr.length - ADMIN_NOTICES_MAX);
+  adminNotices.set(uid, arr);
+  scheduleSave();
+  return item;
+}
+
+async function sendAdminNotice(uid, kind, title, body) {
+  addAdminNotice(uid, kind, title, body);
+  try {
+    await bot.sendMessage(uid, `📨 ${title}\n\n${body}`);
+  } catch (e) {
+    console.error('Admindan xabar yuborish xato:', uid, e.message);
+  }
+}
+
+function adminPermLabel(permId) {
+  const p = PERMS.find((x) => x.id === permId);
+  return p ? p.label : permId;
+}
+
+// Ruxsat berilmagan bo'lsa keyinchalik berilganda adminga «Admindan xabar» yuboriladi
+async function notifyAdminNewPerm(targetId, permId, byUid) {
+  const by = users.get(Number(byUid));
+  const hint = ADMIN_PERM_HINTS[permId] || '';
+  const body =
+    `🛡 Sizga yangi imkoniyat berildi!\n\n` +
+    `➕ Yangi ruxsat: ${adminPermLabel(permId)}\n\n` +
+    (hint ? hint + '\n\n' : '') +
+    `👤 Ruxsat berdi: ${isSuper(byUid) ? '👑 bosh admin' : by ? userLabel(by) : byUid}\n` +
+    `🕒 Vaqt: ${fmtUz(Date.now())}\n\n` +
+    `Mini App ichidagi «🛠 Admin» bo'limida foydalanishingiz mumkin.`;
+  await sendAdminNotice(targetId, 'perm', 'Admindan xabar', body);
+}
+
+// Admin etib tayinlanganda barcha ochilgan imkoniyatlar haqida xabar
+async function notifyAdminAppointed(targetId, byUid) {
+  const by = users.get(Number(byUid));
+  const a = admins.get(Number(targetId));
+  const granted = PERMS.filter((p) => a && a.perms && a.perms[p.id]).map((p) => `• ${p.label}`);
+  const body =
+    `👑 Siz admin etib tayinlandingiz!\n\n` +
+    `Mini App ichidagi «🛠 Admin» bo'limida sizga berilgan imkoniyatlar:\n` +
+    (granted.length ? granted.join('\n') : '• Hozircha ruxsat berilmagan') +
+    `\n\n👤 Tayinlagan: ${isSuper(byUid) ? '👑 bosh admin' : by ? userLabel(by) : byUid}\n` +
+    `🕒 Vaqt: ${fmtUz(Date.now())}\n\n` +
+    `Keyinchalik yangi ruxsat berilsa, bu yerda «Admindan xabar» orqali xabar beramiz.`;
+  await sendAdminNotice(targetId, 'appoint', 'Admindan xabar', body);
+}
 
 function settingsKeyboardFor(chatId) {
   const rows = [
@@ -6563,6 +6658,7 @@ async function handleAdminCallback(chatId, data, msg, answer) {
           admins.set(u.id, { perms: { ...ALL_PERMS, voicecover: false, accountops: false, limits: false } });
           notice = '🛡 Foydalanuvchi admin etib tayinlandi. Unga admin tugmasi ko\'rinadi.';
           toast = 'Admin etib tayinlandi';
+          notifyAdminAppointed(u.id, chatId).catch(() => {});
         }
       } else if (type === 'aue') {
         if (exemptUsers.has(u.id)) {
@@ -6625,8 +6721,10 @@ async function handleAdminCallback(chatId, data, msg, answer) {
         await answer({ text: 'Bu ruxsatni faqat bosh admin bera oladi.' });
         return true;
       }
-      a.perms[perm] = !a.perms[perm];
+      const wasGranted = !!(a.perms && a.perms[perm]);
+      a.perms[perm] = !wasGranted;
       saveData();
+      if (!wasGranted && a.perms[perm]) notifyAdminNewPerm(targetId, perm, chatId).catch(() => {});
       const c = permsScreenContent(targetId, page, idx, chatId);
       await answer({ text: a.perms[perm] ? 'Ruxsat yoqildi' : 'Ruxsat o\'chirildi' });
       if (c) await edit(c.text, c.rows);
@@ -8618,6 +8716,7 @@ function webAccountPayload(uid, tgUser) {
   ];
   return {
     ok: true,
+    admin: webAdminPayload(uid),
     user: {
       id: uid,
       first_name: u.first_name || (tgUser && tgUser.first_name) || '',
@@ -8761,6 +8860,680 @@ async function webRunStemsJob(job, buf, origName, opts) {
   }
 }
 
+// ---------- Mini App: admin panel (faqat egasi va ruxsatli adminlar) ----------
+function webUserLabel(id) {
+  const u = users.get(Number(id));
+  return u ? userLabel(u) : `ID: ${id}`;
+}
+
+function webPendingList() {
+  const out = [];
+  for (const d of accountDeposits) {
+    if (d.status === 'pending') {
+      out.push({
+        kind: 'deposit',
+        t: Number(d.t),
+        uid: Number(d.uid),
+        amount: Number(d.amount) || 0,
+        account: d.account || '',
+        who: webUserLabel(d.uid),
+        title: "Hisobni to'ldirish",
+        method: d.method || 'card',
+      });
+    }
+  }
+  for (const p of ttsPurchases) {
+    if (p.status === 'pending') {
+      out.push({
+        kind: 'tts',
+        t: Number(p.t),
+        uid: Number(p.uid),
+        amount: Number(p.price) || 0,
+        chars: Number(p.chars) || 0,
+        who: webUserLabel(p.uid),
+        title: `TTS paket — ${p.chars} belgi`,
+        method: p.method || 'card',
+      });
+    }
+  }
+  for (const p of coverPurchases) {
+    if (p.status === 'pending') {
+      out.push({
+        kind: 'cover',
+        t: Number(p.t),
+        uid: Number(p.uid),
+        amount: Number(p.price) || 0,
+        who: webUserLabel(p.uid),
+        title: "Ovoz almashtirish — 1 qo'shiq",
+        method: p.method || 'card',
+      });
+    }
+  }
+  out.sort((a, b) => b.t - a.t);
+  return out;
+}
+
+function webAdminPayload(uid) {
+  const sup = isSuper(uid);
+  const isAdm = isAdmin(uid);
+  const perms = {};
+  for (const p of PERMS) perms[p.id] = sup ? true : hasPerm(uid, p.id);
+  const notices = adminNotices.get(Number(uid)) || [];
+  return {
+    isAdmin: isAdm,
+    isSuper: sup,
+    perms,
+    permsList: PERMS.map((p) => ({
+      id: p.id,
+      label: p.label,
+      granted: !!perms[p.id],
+      superOnly: ADMIN_PERMS_SUPER_ONLY.includes(p.id),
+    })),
+    pendingCount: isAdm ? webPendingList().length : 0,
+    noticeUnread: notices.filter((n) => !n.read).length,
+    notices: notices.slice(-20).reverse(),
+  };
+}
+
+async function webAdminBroadcast(byUid, text, ids) {
+  let ok = 0;
+  let fail = 0;
+  for (const id of ids) {
+    try {
+      await bot.sendMessage(id, text);
+      ok++;
+    } catch (e) {
+      fail++;
+    }
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  try {
+    await bot.sendMessage(byUid, `📢 E'lon yuborildi.\n\nYetkazildi: ${ok} ta\nXato: ${fail} ta`);
+  } catch (e) { /* e'tiborsiz */ }
+}
+
+function webAdminAccProfile(targetUid) {
+  const id = Number(targetUid);
+  const u = users.get(id);
+  let last = null;
+  for (const d of accountDeposits) {
+    if (Number(d.uid) === id && d.status === 'approved' && !d.wd) {
+      const t = Number(d.t) || 0;
+      if (!last || t > last.t) last = { t, amount: Number(d.amount) || 0 };
+    }
+  }
+  for (const tr of accountTransfers) {
+    if (Number(tr.uid) === id && !tr.wd) {
+      const t = Number(tr.t) || 0;
+      if (!last || t > last.t) last = { t, amount: Number(tr.amount) || 0 };
+    }
+  }
+  return {
+    uid: id,
+    name: u ? u.first_name || 'Nomsiz' : 'Nomsiz',
+    username: (u && u.username) || '',
+    no: accountNos.get(id) || '',
+    balance: accountBalance(id),
+    referral: availableBalance(id),
+    blocked: accountBlocked.has(id),
+    last,
+  };
+}
+
+async function webHandleAdminApi(req, res, url, uid) {
+  const p = url.pathname;
+  const method = req.method || 'GET';
+  const gate = (perm) => {
+    if (!isAdmin(uid)) {
+      webJson(res, 403, { ok: false, error: 'forbidden', message: "Bu bo'lim faqat adminlar uchun." });
+      return false;
+    }
+    if (perm && !hasPerm(uid, perm)) {
+      webJson(res, 403, { ok: false, error: 'perm', message: "⛔ Sizda bu amal uchun ruxsat yo'q." });
+      return false;
+    }
+    return true;
+  };
+
+  // --- Kutilayotgan to'lov so'rovlari (istalgan admin) ---
+  if (p === '/api/app/admin/pending' && method === 'GET') {
+    if (!gate()) return;
+    return webJson(res, 200, { ok: true, items: webPendingList() });
+  }
+  if (p === '/api/app/admin/pending' && method === 'POST') {
+    if (!gate()) return;
+    const body = await webJsonBody(req);
+    const kind = String(body.kind || '');
+    const t = Number(body.t);
+    const approve = !!body.approve;
+    if (kind === 'deposit') {
+      const d = accountDeposits.find((x) => Number(x.t) === t);
+      if (!d) return webJson(res, 404, { ok: false, error: 'not_found', message: "So'rov topilmadi." });
+      if (d.status !== 'pending') return webJson(res, 400, { ok: false, error: 'done', message: "Bu so'rov allaqachon ko'rib chiqilgan." });
+      if (approve && accountBlocked.has(Number(d.uid))) {
+        return webJson(res, 400, { ok: false, error: 'blocked', message: '🚫 Hisob raqami bloklangan. Avval blokdan chiqaring.' });
+      }
+      d.status = approve ? 'approved' : 'rejected';
+      saveData();
+      if (approve) {
+        bot
+          .sendMessage(
+            d.uid,
+            `✅ To'lovingiz tasdiqlandi!\n\n💰 Hisobingizga +${fmtSom(d.amount)} so'm tushdi.\n💵 Hisob raqamidagi pul: ${fmtSom(accountBalance(d.uid))} so'm\n\nHisobingizni «${BTN_ACCOUNT}» bo'limida ko'ring.`,
+            mainKeyboardFor(d.uid)
+          )
+          .catch(() => {});
+      } else {
+        bot.sendMessage(d.uid, "❌ Hisobni to'ldirish to'lovi rad etildi.\n\nSavol bo'lsa, adminlarga murojaat qiling.").catch(() => {});
+      }
+      return webJson(res, 200, {
+        ok: true,
+        message: approve ? `✅ Tasdiqlandi: +${fmtSom(d.amount)} so'm` : '❌ So\'rov rad etildi.',
+      });
+    }
+    if (kind === 'tts') {
+      const item = ttsPurchases.find((x) => Number(x.t) === t);
+      if (!item) return webJson(res, 404, { ok: false, error: 'not_found', message: "So'rov topilmadi." });
+      if (item.status !== 'pending') return webJson(res, 400, { ok: false, error: 'done', message: "Bu so'rov allaqachon ko'rib chiqilgan." });
+      item.status = approve ? 'approved' : 'rejected';
+      if (approve) {
+        const tu = Number(item.uid);
+        ttsExtraChars.set(tu, (ttsExtraChars.get(tu) || 0) + item.chars);
+      }
+      saveData();
+      if (approve) {
+        bot
+          .sendMessage(item.uid, `✅ Limit oshirildi!\n\n📦 +${item.chars} belgi qo'shildi.\nEndi bir martada ${ttsLimitFor(item.uid)} belgigacha matn yuborishingiz mumkin.`)
+          .catch(() => {});
+      } else {
+        bot.sendMessage(item.uid, "❌ Limit sotib olish so'rovingiz rad etildi.\n\nSavol bo'lsa, adminlarga murojaat qiling.").catch(() => {});
+      }
+      return webJson(res, 200, {
+        ok: true,
+        message: approve ? `✅ Tasdiqlandi: +${item.chars} belgi` : '❌ So\'rov rad etildi.',
+      });
+    }
+    if (kind === 'cover') {
+      const item = coverPurchases.find((x) => Number(x.t) === t);
+      if (!item) return webJson(res, 404, { ok: false, error: 'not_found', message: "So'rov topilmadi." });
+      if (item.status !== 'pending') return webJson(res, 400, { ok: false, error: 'done', message: "Bu so'rov allaqachon ko'rib chiqilgan." });
+      item.status = approve ? 'approved' : 'rejected';
+      if (approve) {
+        const cu = Number(item.uid);
+        coverCredits.set(cu, (coverCredits.get(cu) || 0) + 1);
+      }
+      saveData();
+      if (approve) {
+        mode.set(Number(item.uid), 'cover');
+        bot
+          .sendMessage(item.uid, "✅ To'lovingiz tasdiqlandi!\n\n🎵 Endi qo'shiqni MP3 fayl qilib shu chatga yuboring. Ohang va cho'zilishlar saqlanadi.")
+          .catch(() => {});
+      } else {
+        bot.sendMessage(item.uid, "❌ Ovoz almashtirish to'lovi rad etildi.\n\nSavol bo'lsa, adminlarga murojaat qiling.").catch(() => {});
+      }
+      return webJson(res, 200, { ok: true, message: approve ? '✅ Tasdiqlandi: +1 ta ovoz almashtirish' : '❌ So\'rov rad etildi.' });
+    }
+    return webJson(res, 400, { ok: false, error: 'kind', message: "So'rov turi noto'g'ri." });
+  }
+
+  // --- Admindan xabar (istalgan admin) ---
+  if (p === '/api/app/admin/notices' && method === 'GET') {
+    if (!gate()) return;
+    const arr = (adminNotices.get(Number(uid)) || []).slice().reverse();
+    return webJson(res, 200, { ok: true, notices: arr });
+  }
+  if (p === '/api/app/admin/notices/read' && method === 'POST') {
+    if (!gate()) return;
+    const arr = adminNotices.get(Number(uid)) || [];
+    let n = 0;
+    for (const x of arr) {
+      if (!x.read) {
+        x.read = true;
+        n++;
+      }
+    }
+    if (n) scheduleSave();
+    return webJson(res, 200, { ok: true, read: n });
+  }
+
+  // --- Foydalanuvchilar ---
+  if (p === '/api/app/admin/users' && method === 'GET') {
+    if (!gate()) return;
+    if (!hasPerm(uid, 'users') && !hasPerm(uid, 'message')) {
+      return webJson(res, 403, { ok: false, error: 'perm', message: "⛔ Sizda bu amal uchun ruxsat yo'q." });
+    }
+    const q = String(url.searchParams.get('q') || '').trim().toLowerCase();
+    const pageSize = 20;
+    let list = sortedUsers();
+    if (q) {
+      const qq = q.replace(/^@/, '');
+      list = list.filter(
+        (u) =>
+          String(u.id) === qq ||
+          String(u.username || '').toLowerCase().includes(qq) ||
+          String(u.first_name || '').toLowerCase().includes(qq)
+      );
+    }
+    const pages = Math.max(1, Math.ceil(list.length / pageSize));
+    const page = Math.max(0, Math.min(Number(url.searchParams.get('page')) || 0, pages - 1));
+    const slice = list.slice(page * pageSize, page * pageSize + pageSize);
+    return webJson(res, 200, {
+      ok: true,
+      total: list.length,
+      all: users.size,
+      page,
+      pages,
+      users: slice.map((u) => ({
+        id: u.id,
+        first_name: u.first_name || '',
+        username: u.username || '',
+        admin: admins.has(u.id),
+        super: isSuper(u.id),
+        blocked: blockedUsers.has(u.id),
+        left: leftUsers.has(u.id),
+        exempt: exemptUsers.has(u.id),
+      })),
+    });
+  }
+  if (p === '/api/app/admin/user' && method === 'GET') {
+    if (!gate('users')) return;
+    const id = Number(url.searchParams.get('id'));
+    const u = users.get(id);
+    if (!u) return webJson(res, 404, { ok: false, error: 'not_found', message: 'Foydalanuvchi topilmadi.' });
+    const a = admins.get(id);
+    const out = {
+      ok: true,
+      user: {
+        id: u.id,
+        first_name: u.first_name || '',
+        username: u.username || '',
+        firstSeen: u.firstSeen || 0,
+        lastSeen: u.lastSeen || 0,
+        admin: !!a,
+        super: isSuper(id),
+        blocked: blockedUsers.has(id),
+        left: leftUsers.has(id),
+        exempt: exemptUsers.has(id),
+      },
+      account: {
+        no: accountNos.get(id) || '',
+        balance: accountBalance(id),
+        referral: availableBalance(id),
+        blocked: accountBlocked.has(id),
+      },
+      texts: [],
+      usage: [],
+      perms: null,
+    };
+    if (hasPerm(uid, 'stats')) {
+      out.texts = (history.get(id) || [])
+        .slice(-30)
+        .reverse()
+        .map((h) => ({ t: h.t, text: h.text }));
+      out.usage = (usage.get(id) || [])
+        .slice(-40)
+        .reverse()
+        .map((e) => ({ t: e.t, label: usageLabel(e.f), d: e.d || '' }));
+    }
+    if (hasPerm(uid, 'permissions') && a) {
+      out.perms = PERMS.map((x) => ({
+        id: x.id,
+        label: x.label,
+        granted: !!(a.perms && a.perms[x.id]),
+        superOnly: ADMIN_PERMS_SUPER_ONLY.includes(x.id),
+      }));
+    }
+    return webJson(res, 200, out);
+  }
+  if (p === '/api/app/admin/user' && method === 'POST') {
+    if (!gate('users')) return;
+    const body = await webJsonBody(req);
+    const id = Number(body.id);
+    const action = String(body.action || '');
+    const u = users.get(id);
+    if (!u) return webJson(res, 404, { ok: false, error: 'not_found', message: 'Foydalanuvchi topilmadi.' });
+    if (isSuper(id)) return webJson(res, 403, { ok: false, error: 'super', message: "Bosh adminni o'zgartirib bo'lmaydi." });
+    let message = '';
+    const now = Date.now();
+    if (action === 'block') {
+      if (!blockedUsers.has(id)) {
+        blockedUsers.add(id);
+        addEvent({ t: now, id, type: 'out', reason: 'admin' });
+      }
+      message = '🚫 Foydalanuvchi bloklandi.';
+    } else if (action === 'unblock') {
+      blockedUsers.delete(id);
+      message = '✅ Foydalanuvchi blokdan chiqarildi.';
+    } else if (action === 'admin_add') {
+      if (!admins.has(id)) {
+        blockedUsers.delete(id);
+        admins.set(id, { perms: { ...ALL_PERMS, voicecover: false, accountops: false, limits: false } });
+        saveData();
+        notifyAdminAppointed(id, uid).catch(() => {});
+      }
+      message = '🛡 Foydalanuvchi admin etib tayinlandi.';
+    } else if (action === 'admin_remove') {
+      admins.delete(id);
+      message = "👑 Foydalanuvchi adminlikdan bo'shatildi.";
+    } else if (action === 'exempt_on') {
+      exemptUsers.add(id);
+      message = '🕊 Majburiy obunalardan xalos qilindi.';
+    } else if (action === 'exempt_off') {
+      exemptUsers.delete(id);
+      message = '📌 Majburiy obunalar tiklandi.';
+    } else {
+      return webJson(res, 400, { ok: false, error: 'action', message: "Amal noto'g'ri." });
+    }
+    saveData();
+    return webJson(res, 200, { ok: true, message });
+  }
+
+  // --- Xabar yozish ---
+  if (p === '/api/app/admin/message' && method === 'POST') {
+    if (!gate('message')) return;
+    const body = await webJsonBody(req);
+    const id = Number(body.id);
+    const text = String(body.text || '').trim();
+    if (!text) return webJson(res, 400, { ok: false, error: 'empty', message: "Xabar matni bo'sh." });
+    if (text.length > 4000) return webJson(res, 400, { ok: false, error: 'long', message: 'Xabar juda uzun (4000 belgigacha).' });
+    const u = users.get(id);
+    if (!u) return webJson(res, 404, { ok: false, error: 'not_found', message: 'Foydalanuvchi topilmadi.' });
+    try {
+      await bot.sendMessage(id, text);
+    } catch (e) {
+      return webJson(res, 502, { ok: false, error: 'send', message: "Xabarni yuborib bo'lmadi. Foydalanuvchi botni bloklagan bo'lishi mumkin." });
+    }
+    return webJson(res, 200, { ok: true, message: `✅ Xabar yuborildi: ${userLabel(u)}` });
+  }
+
+  // --- Barchaga e'lon ---
+  if (p === '/api/app/admin/broadcast' && method === 'POST') {
+    if (!gate('broadcast')) return;
+    const body = await webJsonBody(req);
+    const text = String(body.text || '').trim();
+    if (!text) return webJson(res, 400, { ok: false, error: 'empty', message: "E'lon matni bo'sh." });
+    if (text.length > 4000) return webJson(res, 400, { ok: false, error: 'long', message: "E'lon juda uzun (4000 belgigacha)." });
+    const ids = [...users.keys()];
+    webAdminBroadcast(uid, text, ids).catch(() => {});
+    return webJson(res, 200, { ok: true, message: `📢 E'lon yuborilmoqda: ${ids.length} ta foydalanuvchi. Natija botga xabar qilib yuboriladi.` });
+  }
+
+  // --- Statistika ---
+  if (p === '/api/app/admin/stats' && method === 'GET') {
+    if (!gate('stats')) return;
+    const totals = usageTotals().map((x) => ({ f: x.f, label: usageLabel(x.f), n: x.n, users: x.users }));
+    return webJson(res, 200, {
+      ok: true,
+      summary: statsSummaryLines(),
+      events: events.slice(-30).reverse().map(eventLine),
+      totals,
+      totalUsage: totalUsageCount(),
+    });
+  }
+  if (p === '/api/app/admin/usage' && method === 'GET') {
+    if (!gate('stats')) return;
+    return webJson(res, 200, {
+      ok: true,
+      total: totalUsageCount(),
+      totals: usageTotals().map((x) => ({ f: x.f, label: usageLabel(x.f), n: x.n, users: x.users })),
+      recent: recentUsage(25).map(recentUsageLine),
+    });
+  }
+
+  // --- Limitlar ---
+  if (p === '/api/app/admin/limits' && method === 'GET') {
+    if (!gate('limits')) return;
+    const c = await limitsContent(url.searchParams.get('force') === '1');
+    return webJson(res, 200, { ok: true, text: c.text, updated: Date.now() });
+  }
+
+  // --- Admin ruxsatlari ---
+  if (p === '/api/app/admin/admins' && method === 'GET') {
+    if (!gate('permissions')) return;
+    const list = [...admins.entries()].map(([id, a]) => {
+      const u = users.get(id);
+      return {
+        id,
+        name: u ? userLabel(u) : String(id),
+        perms: PERMS.map((x) => ({
+          id: x.id,
+          label: x.label,
+          granted: !!(a.perms && a.perms[x.id]),
+          superOnly: ADMIN_PERMS_SUPER_ONLY.includes(x.id),
+        })),
+      };
+    });
+    return webJson(res, 200, { ok: true, admins: list });
+  }
+  if (p === '/api/app/admin/perms' && method === 'POST') {
+    if (!gate('permissions')) return;
+    const body = await webJsonBody(req);
+    const targetId = Number(body.id);
+    const perm = String(body.perm || '');
+    const grant = !!body.grant;
+    const a = admins.get(targetId);
+    if (!a || !PERMS.some((x) => x.id === perm)) return webJson(res, 404, { ok: false, error: 'not_found', message: 'Admin yoki ruxsat topilmadi.' });
+    if (ADMIN_PERMS_SUPER_ONLY.includes(perm) && !isSuper(uid)) {
+      return webJson(res, 403, { ok: false, error: 'super', message: 'Bu ruxsatni faqat bosh admin bera oladi.' });
+    }
+    const was = !!(a.perms && a.perms[perm]);
+    a.perms[perm] = grant;
+    saveData();
+    if (grant && !was) notifyAdminNewPerm(targetId, perm, uid).catch(() => {});
+    return webJson(res, 200, {
+      ok: true,
+      message: grant
+        ? was ? 'Ruxsat allaqachon yoqilgan.' : `✅ Ruxsat yoqildi: ${adminPermLabel(perm)}`
+        : `Ruxsat o'chirildi: ${adminPermLabel(perm)}`,
+      granted: grant,
+      changed: was !== grant,
+    });
+  }
+
+  // --- To'lov sozlamalari ---
+  if (p === '/api/app/admin/pay' && method === 'GET') {
+    if (!gate('payment')) return;
+    return webJson(res, 200, {
+      ok: true,
+      card: paymentCard,
+      coverPrice,
+      packs: ttsPacks.map((x, i) => ({ idx: i, chars: x.chars, price: x.price })),
+    });
+  }
+  if (p === '/api/app/admin/pay' && method === 'POST') {
+    if (!gate('payment')) return;
+    const body = await webJsonBody(req);
+    const action = String(body.action || '');
+    if (action === 'card') {
+      const card = normalizePayCard(body.card);
+      if (!card) {
+        return webJson(res, 400, { ok: false, error: 'card', message: "Karta raqami 16 xonali bo'lishi kerak. Namuna: 8600 1234 5678 9012" });
+      }
+      paymentCard = card;
+      saveData();
+      return webJson(res, 200, { ok: true, message: `✅ To'lov kartasi saqlandi: ${card}`, card });
+    }
+    if (action === 'pack_add') {
+      const chars = Math.floor(Number(String(body.chars ?? '').replace(/\D/g, '')));
+      const price = Math.floor(Number(String(body.price ?? '').replace(/\D/g, '')));
+      if (!(chars >= 1 && chars <= 1000000) || !(price >= 100 && price <= 100000000)) {
+        return webJson(res, 400, { ok: false, error: 'pack', message: "Belgi soni (1–1 000 000) va narxni (100 so'mdan) to'g'ri kiriting." });
+      }
+      ttsPacks.push({ chars, price });
+      saveData();
+      return webJson(res, 200, { ok: true, message: `✅ Paket qo'shildi: ${chars} belgi — ${fmtSom(price)} so'm` });
+    }
+    if (action === 'pack_del') {
+      const idx = Number(body.idx);
+      if (ttsPacks.length <= 1) return webJson(res, 400, { ok: false, error: 'pack', message: 'Kamida bitta paket qolishi kerak.' });
+      if (!Number.isInteger(idx) || idx < 0 || idx >= ttsPacks.length) {
+        return webJson(res, 404, { ok: false, error: 'not_found', message: 'Paket topilmadi.' });
+      }
+      const rem = ttsPacks.splice(idx, 1)[0];
+      ttsPick.clear();
+      saveData();
+      return webJson(res, 200, { ok: true, message: `🗑 Paket o'chirildi: ${rem.chars} belgi — ${fmtSom(rem.price)} so'm` });
+    }
+    if (action === 'cover_price') {
+      const price = Math.floor(Number(String(body.price ?? '').replace(/\D/g, '')));
+      if (!(price >= 100 && price <= 100000000)) {
+        return webJson(res, 400, { ok: false, error: 'price', message: "Narx noto'g'ri. 100 so'mdan katta raqam kiriting." });
+      }
+      coverPrice = price;
+      saveData();
+      return webJson(res, 200, { ok: true, message: `✅ Ovoz almashtirish narxi saqlandi: ${fmtSom(coverPrice)} so'm` });
+    }
+    return webJson(res, 400, { ok: false, error: 'action', message: "Amal noto'g'ri." });
+  }
+
+  // --- Majburiy obunalar ---
+  if (p === '/api/app/admin/channels' && method === 'GET') {
+    if (!gate('mandatory')) return;
+    return webJson(res, 200, {
+      ok: true,
+      channels: channels.map((c, i) => ({ idx: i, title: c.title || c.link, link: c.link, ref: c.ref })),
+    });
+  }
+  if (p === '/api/app/admin/channels' && method === 'POST') {
+    if (!gate('mandatory')) return;
+    const body = await webJsonBody(req);
+    const action = String(body.action || '');
+    if (action === 'add') {
+      const parsed = parseChannelInput(body.link);
+      if (!parsed) return webJson(res, 400, { ok: false, error: 'link', message: "Link noto'g'ri. Namuna: https://t.me/kanal_nomi" });
+      if (parsed.invite) {
+        return webJson(res, 400, { ok: false, error: 'link', message: "Maxfiy (invite) havolani tekshirib bo'lmaydi. Ochiq kanal havolasini (https://t.me/nomi) yuboring." });
+      }
+      if (channels.some((c) => c.ref.toLowerCase() === parsed.ref.toLowerCase())) {
+        return webJson(res, 400, { ok: false, error: 'exists', message: "Bu kanal allaqachon majburiy obunalar ro'yxatida bor." });
+      }
+      try {
+        const chat = await bot.getChat(parsed.ref);
+        const botId = await getBotId();
+        const mem = await bot.getChatMember(parsed.ref, botId);
+        if (!['creator', 'administrator'].includes(mem.status)) {
+          return webJson(res, 400, { ok: false, error: 'not_admin', message: "Bot bu kanalda admin emas. Botni kanal yoki guruhga admin qilib qo'shing." });
+        }
+        const title = chat.title || parsed.link;
+        const link = /^https?:\/\//i.test(parsed.link) ? parsed.link : chat.username ? 'https://t.me/' + chat.username : parsed.link;
+        channels.push({ ref: parsed.ref, link, title });
+        saveData();
+        return webJson(res, 200, { ok: true, message: `✅ Majburiy obuna qo'shildi: ${title}` });
+      } catch (e) {
+        return webJson(res, 400, { ok: false, error: 'chat', message: 'Kanal topilmadi yoki bot u yerda admin emas.' });
+      }
+    }
+    if (action === 'del') {
+      const idx = Number(body.idx);
+      const c = channels[idx];
+      if (!c) return webJson(res, 404, { ok: false, error: 'not_found', message: 'Kanal topilmadi.' });
+      channels.splice(idx, 1);
+      saveData();
+      return webJson(res, 200, { ok: true, message: `✅ Kanal olib tashlandi: ${c.title || c.link}` });
+    }
+    return webJson(res, 400, { ok: false, error: 'action', message: "Amal noto'g'ri." });
+  }
+
+  // --- Hisob raqam orqali boshqarish ---
+  if (p === '/api/app/admin/account' && method === 'GET') {
+    if (!gate('accountops')) return;
+    const no = String(url.searchParams.get('no') || '').replace(/\D/g, '');
+    if (!no) return webJson(res, 400, { ok: false, error: 'no', message: 'Hisob raqamini kiriting.' });
+    const target = accAdminUidByNo(no);
+    if (!target) return webJson(res, 404, { ok: false, error: 'not_found', message: 'Bu hisob raqami topilmadi.' });
+    return webJson(res, 200, { ok: true, profile: webAdminAccProfile(target) });
+  }
+  if (p === '/api/app/admin/account' && method === 'POST') {
+    if (!gate('accountops')) return;
+    const body = await webJsonBody(req);
+    const target = Number(body.uid);
+    const action = String(body.action || '');
+    if (!target || !accountNos.has(target)) return webJson(res, 404, { ok: false, error: 'not_found', message: 'Hisob raqami topilmadi.' });
+    if (action === 'add') {
+      if (accountBlocked.has(target)) return webJson(res, 400, { ok: false, error: 'blocked', message: 'Hisob raqami bloklangan. Avval blokdan chiqaring.' });
+      const amount = Math.floor(Number(String(body.amount ?? '').replace(/\D/g, '')));
+      if (!(amount >= 100 && amount <= 100000000)) return webJson(res, 400, { ok: false, error: 'amount', message: "Summa noto'g'ri. Namuna: 50000" });
+      accountDeposits.push({
+        t: Date.now(),
+        uid: target,
+        account: accountNoFor(target),
+        amount,
+        status: 'approved',
+        method: 'admin',
+        by: Number(uid),
+      });
+      accountDeposits.sort((a, b) => a.t - b.t);
+      if (accountDeposits.length > 5000) accountDeposits.splice(0, accountDeposits.length - 5000);
+      saveData();
+      bot
+        .sendMessage(target, `✅ Hisobingizga ${fmtSom(amount)} so'm pul o'tkazildi.\n\n💵 Hisob raqamidagi pul: ${fmtSom(accountBalance(target))} so'm`, mainKeyboardFor(target))
+        .catch(() => {});
+      return webJson(res, 200, {
+        ok: true,
+        message: `✅ Hisob raqamga ${fmtSom(amount)} so'm o'tkazildi.`,
+        profile: webAdminAccProfile(target),
+      });
+    }
+    if (action === 'block') {
+      const was = accountBlocked.has(target);
+      if (was) accountBlocked.delete(target);
+      else accountBlocked.add(target);
+      saveData();
+      bot
+        .sendMessage(
+          target,
+          was
+            ? "✅ Hisob raqamingiz blokdan chiqarildi. Endi pul tushirish va o'tkazmalar ishlaydi."
+            : "🚫 Hisob raqamingiz vaqtincha bloklangan. Administrator bilan bog'laning.",
+          mainKeyboardFor(target)
+        )
+        .catch(() => {});
+      return webJson(res, 200, {
+        ok: true,
+        message: was ? '✅ Hisob raqami blokdan chiqarildi.' : '🚫 Hisob raqami vaqtincha bloklandi.',
+        profile: webAdminAccProfile(target),
+      });
+    }
+    if (action === 'withdraw') {
+      if (accountBlocked.has(target)) return webJson(res, 400, { ok: false, error: 'blocked', message: 'Hisob raqami bloklangan. Avval blokdan chiqaring.' });
+      const bal = accountBalance(target);
+      if (bal <= 0) return webJson(res, 400, { ok: false, error: 'empty', message: "Hisob raqamida pul yo'q." });
+      const items = [];
+      for (const d of accountDeposits) {
+        if (Number(d.uid) === target && d.status === 'approved' && !d.wd) {
+          items.push({ t: Number(d.t) || 0, amount: Number(d.amount) || 0, rec: d });
+        }
+      }
+      for (const tr of accountTransfers) {
+        if (Number(tr.uid) === target && !tr.wd) {
+          items.push({ t: Number(tr.t) || 0, amount: Number(tr.amount) || 0, rec: tr });
+        }
+      }
+      items.sort((a, b) => b.t - a.t);
+      if (!items.length) {
+        return webJson(res, 400, { ok: false, error: 'empty', message: 'Yechib olish uchun tushirilgan pul topilmadi.' });
+      }
+      const last = items[0];
+      const amount = Math.min(last.amount, bal);
+      last.rec.wd = true;
+      accountWithdrawals.push({ t: Date.now(), uid: target, amount, by: Number(uid), refT: last.t });
+      if (accountWithdrawals.length > 5000) accountWithdrawals.splice(0, accountWithdrawals.length - 5000);
+      saveData();
+      bot
+        .sendMessage(target, `ℹ️ Hisob raqamingizdan ${fmtSom(amount)} so'm yechib olindi.\n\n💵 Hisob raqamidagi pul: ${fmtSom(accountBalance(target))} so'm`, mainKeyboardFor(target))
+        .catch(() => {});
+      return webJson(res, 200, {
+        ok: true,
+        message: `✅ Hisob raqamdan ${fmtSom(amount)} so'm yechib olindi.`,
+        profile: webAdminAccProfile(target),
+      });
+    }
+    return webJson(res, 400, { ok: false, error: 'action', message: "Amal noto'g'ri." });
+  }
+
+  return webJson(res, 404, { ok: false, error: 'not_found', message: 'Admin bo\'limi topilmadi.' });
+}
+
 async function webHandleApi(req, res, url) {
   const p = url.pathname;
   if (p.startsWith('/api/app/file/') && req.method === 'GET') {
@@ -8776,6 +9549,11 @@ async function webHandleApi(req, res, url) {
   }
 
   try {
+    // --- Admin panel (faqat ruxsatli adminlar uchun) ---
+    if (p.startsWith('/api/app/admin/')) {
+      return await webHandleAdminApi(req, res, url, uid);
+    }
+
     // --- Profil va hisob ma'lumotlari ---
     if (p === '/api/app/me' && req.method === 'GET') {
       return webJson(res, 200, webAccountPayload(uid, auth.user));
@@ -8828,9 +9606,29 @@ async function webHandleApi(req, res, url) {
         addHistory(uid, { t: Date.now(), text, s: { ...getSettings(uid), speed, character } });
         addUsage(uid, 'tts', text.slice(0, 120));
         scheduleSave();
-        const isOgg = audio.length > 4 && audio.slice(0, 4).toString('latin1') === 'OggS';
+        // Telegram WebView'da ogg ba'zi qurilmalarda ijrolanmaydi: barcha qurilmada ishlashi uchun MP3 ga aylantiramiz
+        let outBuf = audio;
+        let isOgg = audio.length > 4 && audio.slice(0, 4).toString('latin1') === 'OggS';
+        if (isOgg) {
+          const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'web-tts-'));
+          try {
+            const src = path.join(dir, 'in.ogg');
+            const dst = path.join(dir, 'out.mp3');
+            fs.writeFileSync(src, audio);
+            await ffRun(['-y', '-hide_banner', '-loglevel', 'error', '-i', src, '-vn', '-ar', '44100', '-b:a', '128k', dst], 120000);
+            const mp3 = fs.readFileSync(dst);
+            if (mp3.length > 512) {
+              outBuf = mp3;
+              isOgg = false;
+            }
+          } catch (e) {
+            console.error('WebApp TTS mp3 xato:', e.message);
+          } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+          }
+        }
         const fname = isOgg ? 'ovoz.ogg' : 'ovoz.mp3';
-        const token = webStoreFile(audio, isOgg ? 'audio/ogg' : 'audio/mpeg', fname);
+        const token = webStoreFile(outBuf, isOgg ? 'audio/ogg' : 'audio/mpeg', fname);
         return webJson(res, 200, {
           ok: true,
           url: '/api/app/file/' + token,

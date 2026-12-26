@@ -294,6 +294,21 @@ audio { filter: invert(0.92) hue-rotate(180deg); width: 100%; }
 
 .error-card { border-color: rgba(251, 113, 133, 0.4); background: rgba(251, 113, 133, 0.08); color: #fecdd3; font-size: 13px; text-align: center; }
 
+/* ---------- Admin ---------- */
+.feature { position: relative; }
+.feature-badge { position: absolute; top: 12px; right: 12px; min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px; display: grid; place-items: center; background: var(--grad); color: #fff; font-size: 11px; font-weight: 750; box-shadow: 0 6px 16px rgba(192, 38, 211, 0.45); }
+.adm-lines { white-space: pre-wrap; word-break: break-word; font-size: 12.5px; line-height: 1.55; color: #e4e4f2; }
+.adm-row { width: 100%; text-align: left; background: none; }
+.adm-search { display: flex; gap: 8px; margin-bottom: 12px; }
+.adm-search .input { flex: 1; min-width: 0; }
+.adm-search .btn { flex: 0 0 auto; }
+.adm-pager { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 12px; }
+.adm-btns { display: flex; gap: 8px; }
+.perm-btn { display: block; width: 100%; text-align: left; padding: 11px 12px; border-radius: 13px; margin-bottom: 8px; background: rgba(255, 255, 255, 0.04); border: 1px solid var(--line); font-size: 12.5px; font-weight: 600; color: var(--muted); transition: border-color 0.2s, background 0.2s; }
+.perm-btn.on { color: #fff; background: linear-gradient(135deg, rgba(139, 92, 246, 0.28), rgba(217, 70, 239, 0.16)); border-color: rgba(216, 180, 254, 0.45); }
+.perm-btn[disabled] { opacity: 0.45; }
+.adm-unread { border-color: rgba(192, 132, 252, 0.55); box-shadow: 0 0 0 1px rgba(192, 132, 252, 0.18) inset; }
+
 @media (min-width: 600px) {
   .app { padding-top: 4px; }
   .banner { padding: 24px 22px; }

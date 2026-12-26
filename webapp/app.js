@@ -13,6 +13,7 @@
     stem: { file: null, url: '', duration: 0, channels: 0, start: 0, end: 0, mode: 'both', busy: false, peaks: [] },
     tts: { voice: '', speed: 'normal', character: 'normal', busy: false },
     pdf: { files: [], tab: 'images' },
+    admin: { section: '', userBack: 'users', userPage: 0, userQ: '', pick: false },
     amount: 0,
     receipt: null,
   };
@@ -143,6 +144,9 @@
     if (tab === 'account') {
       loadMe().catch(() => {});
     }
+    if (tab === 'admin') {
+      loadMe().catch(() => {});
+    }
     haptic('light');
   }
 
@@ -158,6 +162,7 @@
     renderHome();
     renderTts();
     renderAccount();
+    renderAdmin();
   }
 
   // ---------- Home ----------
@@ -258,12 +263,14 @@
     $('ttsGoBtn').disabled = true;
     $('ttsBusy').classList.remove('hidden');
     $('ttsResult').classList.add('hidden');
+    $('ttsAudioErr').classList.add('hidden');
     haptic('light');
     try {
       const res = await api('/api/app/tts', {
         method: 'POST',
         json: { text, voice: S.tts.voice, speed: S.tts.speed, character: S.tts.character },
       });
+      $('ttsAudioErr').classList.add('hidden');
       $('ttsAudio').src = res.url;
       const dl = $('ttsDownload');
       dl.href = res.url;
@@ -1038,6 +1045,16 @@
     $('ttsText').addEventListener('input', updateTtsCounter);
     $('ttsGoBtn').addEventListener('click', runTts);
     $('ttsBuyLink').addEventListener('click', openPacksSheet);
+    $('ttsAudio').addEventListener('error', () => {
+      if ($('ttsAudio').getAttribute('src')) $('ttsAudioErr').classList.remove('hidden');
+    });
+
+    // Admin
+    $('adminMenu').addEventListener('click', (ev) => {
+      const b = ev.target.closest('[data-admin]');
+      if (b) openAdminSection(b.dataset.admin);
+    });
+    $('sheetBody').addEventListener('click', adminClick);
 
     // PDF
     $('pdfTabs').addEventListener('click', (ev) => {
@@ -1100,6 +1117,646 @@
         b.disabled = false;
       }
     });
+  }
+
+  // ---------- Admin panel ----------
+  const ADMIN_TITLES = {
+    pending: "💳 To'lov so'rovlari",
+    notices: '📨 Admindan xabar',
+    users: '👥 Foydalanuvchilar',
+    stats: '📊 Statistika',
+    usage: '📈 Xizmatlar statistikasi',
+    limits: '📊 Limitlar',
+    perms: '🛡 Admin ruxsatlari',
+    message: '✉️ Xabar yozish',
+    broadcast: "📢 Barchaga e'lon",
+    mandatory: '📌 Majburiy obunalar',
+    payment: "💳 To'lov sozlamalari",
+    account: '🔎 Hisob raqam orqali',
+  };
+  const ADMIN_ICONS = ['fi-violet', 'fi-cyan', 'fi-pink', 'fi-amber'];
+  const ADMIN_MENU = [
+    { key: 'pending', em: '💳', name: "To'lov so'rovlari", desc: 'Cheklarni tasdiqlash yoki rad etish', any: true, badge: 'pendingCount' },
+    { key: 'notices', em: '📨', name: 'Admindan xabar', desc: 'Yangi imkoniyatlar haqidagi xabarlar', any: true, badge: 'noticeUnread' },
+    { key: 'users', em: '👥', name: 'Foydalanuvchilar', desc: "Ro'yxat, bloklash, admin tayinlash", perm: 'users' },
+    { key: 'stats', em: '📊', name: 'Statistika', desc: "O'sish, matnlar, kirish-chiqish", perm: 'stats' },
+    { key: 'usage', em: '📈', name: 'Xizmatlar', desc: 'Qaysi xizmat qancha ishlatilgan', perm: 'stats' },
+    { key: 'limits', em: '📊', name: 'Limitlar', desc: 'Render va ElevenLabs limitlari', perm: 'limits' },
+    { key: 'perms', em: '🛡', name: 'Admin ruxsatlari', desc: 'Adminlar va ruxsatlarni boshqarish', perm: 'permissions' },
+    { key: 'message', em: '✉️', name: 'Xabar yozish', desc: "Foydalanuvchiga xabar yuborish", perm: 'message' },
+    { key: 'broadcast', em: '📢', name: "Barchaga e'lon", desc: 'Barcha foydalanuvchilarga xabar', perm: 'broadcast' },
+    { key: 'mandatory', em: '📌', name: 'Majburiy obunalar', desc: "Kanal qo'shish va o'chirish", perm: 'mandatory' },
+    { key: 'payment', em: '💳', name: "To'lov sozlamalari", desc: 'Karta, paketlar va narxlar', perm: 'payment' },
+    { key: 'account', em: '🔎', name: 'Hisob raqam orqali', desc: "Pul o'tkazish, bloklash, yechish", perm: 'accountops' },
+  ];
+
+  function renderAdmin() {
+    const tab = $('tabAdmin');
+    const a = S.me && S.me.admin;
+    if (!tab) return;
+    tab.classList.toggle('hidden', !(a && a.isAdmin));
+    if (!(a && a.isAdmin)) return;
+    $('adminSub').textContent = a.isSuper
+      ? "👑 Bosh admin — barcha bo'limlar ochiq."
+      : 'Sizga berilgan ruxsatlar asosida faqat shu bo\'limlar ko\'rinadi.';
+    const perms = a.perms || {};
+    const items = ADMIN_MENU.filter((m) => m.any || perms[m.perm]);
+    $('adminMenu').innerHTML = items
+      .map((m, i) => {
+        const n = m.badge ? Number(a[m.badge]) || 0 : 0;
+        return (
+          `<button class="feature" type="button" data-admin="${m.key}">` +
+          `<div class="feature-icon ${ADMIN_ICONS[i % ADMIN_ICONS.length]}">${m.em}</div>` +
+          (n ? `<span class="feature-badge">${n}</span>` : '') +
+          `<div class="feature-name">${esc(m.name)}</div>` +
+          `<div class="feature-desc">${esc(m.desc)}</div>` +
+          `</button>`
+        );
+      })
+      .join('');
+  }
+
+  function adminApi(path, opts) {
+    return api('/api/app/admin/' + path, opts);
+  }
+
+  async function openAdminSection(key) {
+    S.admin.section = key;
+    haptic('light');
+    if (key !== 'users' && key !== 'message') {
+      S.admin.userQ = '';
+      S.admin.userPage = 0;
+    }
+    openSheet(ADMIN_TITLES[key] || 'Admin panel', '<div class="empty">⏳ Yuklanmoqda...</div>');
+    try {
+      if (key === 'pending') return await loadAdminPending();
+      if (key === 'notices') return await loadAdminNotices();
+      if (key === 'users') return await loadAdminUsers(0, '');
+      if (key === 'stats') return await loadAdminStats();
+      if (key === 'usage') return await loadAdminUsage();
+      if (key === 'limits') return await loadAdminLimits(false);
+      if (key === 'perms') return await loadAdminAdmins();
+      if (key === 'message') return await loadAdminMessage(0, '');
+      if (key === 'broadcast') return loadAdminBroadcast();
+      if (key === 'mandatory') return await loadAdminChannels();
+      if (key === 'payment') return await loadAdminPay();
+      if (key === 'account') return loadAdminAccount(null);
+    } catch (e) {
+      sheetMsg(e.message || 'Yuklab bo\'lmadi.', true);
+    }
+  }
+
+  function sheetMsg(msg, isErr) {
+    $('sheetBody').innerHTML = `<div class="card-mini"${isErr ? ' style="color:#fecdd3;border-color:rgba(251,113,133,.4)"' : ''}>${esc(msg)}</div>`;
+  }
+
+  // --- Kutilayotgan to'lov so'rovlari ---
+  async function loadAdminPending() {
+    const res = await adminApi('pending');
+    const items = res.items || [];
+    if (!items.length) {
+      sheetMsg("Hozircha kutilayotgan to'lov so'rovlari yo'q.");
+      return;
+    }
+    const html = items
+      .map(
+        (it) =>
+          `<div class="card-mini">` +
+          `<div class="buy-title">${esc(it.title)}</div>` +
+          `<div class="muted small">👤 ${esc(it.who)} · ID: ${it.uid}${it.account ? ' · Hisob: ' + esc(it.account) : ''}</div>` +
+          `<div class="muted small">🕒 ${fmtDate(it.t)}</div>` +
+          `<div class="card-copy-row" style="margin-top:10px"><b>${fmtSom(it.amount)} so'm</b>` +
+          `<div class="adm-btns">` +
+          `<button class="btn btn-soft btn-sm" type="button" data-adm="pending-decide" data-kind="${esc(it.kind)}" data-t="${it.t}" data-approve="0">❌ Rad etish</button>` +
+          `<button class="btn btn-primary btn-sm" type="button" data-adm="pending-decide" data-kind="${esc(it.kind)}" data-t="${it.t}" data-approve="1">✅ Tasdiqlash</button>` +
+          `</div></div></div>`
+      )
+      .join('');
+    $('sheetBody').innerHTML = html;
+  }
+
+  // --- Admindan xabar ---
+  async function loadAdminNotices() {
+    const res = await adminApi('notices');
+    const list = res.notices || [];
+    if (!list.length) {
+      sheetMsg("Hozircha xabarlar yo'q. Ruxsat berilganda yoki admin etib tayinlanganda shu yerda xabar paydo bo'ladi.");
+    } else {
+      $('sheetBody').innerHTML = list
+        .map(
+          (n) =>
+            `<div class="card-mini${n.read ? '' : ' adm-unread'}">` +
+            `<div class="buy-title">📨 ${esc(n.title)}</div>` +
+            `<div class="muted small">${fmtDate(n.t)}</div>` +
+            `<div class="adm-lines" style="margin-top:8px">${esc(n.text)}</div>` +
+            `</div>`
+        )
+        .join('');
+    }
+    api('/api/app/admin/notices/read', { method: 'POST', json: {} })
+      .then(() => loadMe())
+      .catch(() => {});
+  }
+
+  // --- Foydalanuvchilar ---
+  function admUsersHtml(res, pick) {
+    const list = res.users || [];
+    let h =
+      `<div class="adm-search">` +
+      `<input class="input" id="admUserQ" placeholder="Ism, username yoki ID" value="${esc(S.admin.userQ || '')}">` +
+      `<button class="btn btn-soft btn-sm" type="button" data-adm="users-search" data-pick="${pick ? '1' : '0'}">🔍</button>` +
+      `</div>`;
+    h += `<div class="muted small" style="margin:0 2px 10px">Jami: ${res.all} ta · Topildi: ${res.total} ta</div>`;
+    if (!list.length) {
+      h += '<div class="empty">Foydalanuvchi topilmadi.</div>';
+      return h;
+    }
+    h += '<div class="card-mini list-card" style="padding:0 14px">';
+    h += list
+      .map((u) => {
+        const tags = [];
+        if (u.super) tags.push(['👑 bosh admin', 'approved']);
+        else if (u.admin) tags.push(['🛡 admin', 'approved']);
+        if (u.blocked) tags.push(['🚫 bloklangan', 'rejected']);
+        if (u.left) tags.push(['🚪 chiqqan', 'pending']);
+        const tagsHtml = tags.map((x) => `<span class="badge ${x[1]}">${x[0]}</span>`).join('');
+        return (
+          `<button class="list-row adm-row" type="button" data-adm="${pick ? 'msg-pick' : 'user-open'}" data-id="${u.id}">` +
+          `<div class="list-ic">${u.super ? '👑' : u.admin ? '🛡' : '👤'}</div>` +
+          `<div class="list-main"><div class="list-title">${esc(u.first_name || 'Nomsiz')}${u.username ? ' <span class="muted small">@' + esc(u.username) + '</span>' : ''}${tagsHtml}</div>` +
+          `<div class="list-sub">ID: ${u.id}</div></div>` +
+          `<div class="list-amt muted">›</div>` +
+          `</button>`
+        );
+      })
+      .join('');
+    h += '</div>';
+    if (res.pages > 1) {
+      h +=
+        `<div class="adm-pager">` +
+        `<button class="btn btn-soft btn-sm" type="button" data-adm="users-page" data-page="${res.page - 1}" data-pick="${pick ? '1' : '0'}"${res.page <= 0 ? ' disabled' : ''}>← Oldingi</button>` +
+        `<span class="muted small">${res.page + 1} / ${res.pages}</span>` +
+        `<button class="btn btn-soft btn-sm" type="button" data-adm="users-page" data-page="${res.page + 1}" data-pick="${pick ? '1' : '0'}"${res.page >= res.pages - 1 ? ' disabled' : ''}>Keyingi →</button>` +
+        `</div>`;
+    }
+    return h;
+  }
+
+  async function loadAdminUsers(page, q) {
+    S.admin.userQ = q == null ? S.admin.userQ : q;
+    const qs = `users?page=${Number(page) || 0}&q=${encodeURIComponent(S.admin.userQ || '')}`;
+    const res = await adminApi(qs);
+    $('sheetBody').innerHTML = admUsersHtml(res, false);
+  }
+
+  async function loadAdminMessage(page, q) {
+    S.admin.userQ = q == null ? S.admin.userQ : q;
+    const res = await adminApi(`users?page=${Number(page) || 0}&q=${encodeURIComponent(S.admin.userQ || '')}`);
+    $('sheetBody').innerHTML =
+      `<div class="field"><label for="admMsgId">Foydalanuvchi ID</label><input class="input" id="admMsgId" type="number" inputmode="numeric" placeholder="Masalan: 123456789"></div>` +
+      `<div class="field"><label for="admMsgText">Xabar matni</label><textarea class="textarea" id="admMsgText" rows="4" placeholder="Xabar yozing..."></textarea></div>` +
+      `<button class="btn btn-primary btn-block" type="button" data-adm="msg-send">✉️ Yuborish</button>` +
+      `<div class="section-title">Foydalanuvchini tanlang</div>` +
+      admUsersHtml(res, true);
+  }
+
+  async function openAdminUser(id, back) {
+    S.admin.userBack = back || 'users';
+    openSheet('👤 Foydalanuvchi', '<div class="empty">⏳ Yuklanmoqda...</div>');
+    try {
+      const res = await adminApi('user?id=' + encodeURIComponent(id));
+      $('sheetBody').innerHTML = admUserCardHtml(res);
+    } catch (e) {
+      sheetMsg(e.message || 'Yuklab bo\'lmadi.', true);
+    }
+  }
+
+  function admPermButtons(id, perms) {
+    return (perms || [])
+      .map(
+        (p) =>
+          `<button class="perm-btn${p.granted ? ' on' : ''}" type="button" data-adm="perm-toggle" data-id="${id}" data-perm="${esc(p.id)}" data-grant="${p.granted ? '0' : '1'}"${p.superOnly && !(S.me.admin && S.me.admin.isSuper) ? ' disabled' : ''}>` +
+          `${p.granted ? '✅' : '⬜'} ${esc(p.label)}${p.superOnly ? ' 👑' : ''}</button>`
+      )
+      .join('');
+  }
+
+  function admUserCardHtml(res) {
+    const u = res.user;
+    const acc = res.account || {};
+    const perms = (S.me && S.me.admin && S.me.admin.perms) || {};
+    const isSup = S.me && S.me.admin && S.me.admin.isSuper;
+    let h =
+      `<div class="card-mini adm-lines">` +
+      `<b>${esc(u.first_name || 'Nomsiz')}${u.username ? ' · @' + esc(u.username) : ''}</b>\n` +
+      `ID: ${u.id}\n` +
+      `Holati: ${u.blocked ? '🚫 bloklangan' : u.left ? '🚪 chiqqan' : '✅ faol'}\n` +
+      `Admin: ${u.super ? '👑 bosh admin' : u.admin ? '🛡 admin' : "yo'q"}\n` +
+      `Majburiy obuna: ${u.exempt ? '🕊 xalos qilingan' : '📌 talab qilinadi'}\n` +
+      `Hisob raqami: ${esc(acc.no || '—')}\n` +
+      `Hisobdagi pul: ${fmtSom(acc.balance)} so'm\n` +
+      `Referal hisobi: ${fmtSom(acc.referral)} so'm\n` +
+      `Kirdi: ${fmtDate(u.firstSeen)}\n` +
+      `Oxirgi faollik: ${fmtDate(u.lastSeen)}` +
+      `</div>`;
+    if (!u.super && perms.users) {
+      h +=
+        `<button class="btn btn-soft btn-block" type="button" data-adm="user-act" data-id="${u.id}" data-act="${u.blocked ? 'unblock' : 'block'}">${u.blocked ? '✅ Blokdan chiqarish' : '🚫 Bloklash'}</button>` +
+        `<button class="btn btn-soft btn-block" type="button" data-adm="user-act" data-id="${u.id}" data-act="${u.admin ? 'admin_remove' : 'admin_add'}">${u.admin ? "👑 Adminlikdan bo'shatish" : '👑 Admin etib tayinlash'}</button>`;
+      if (!u.admin) {
+        h += `<button class="btn btn-soft btn-block" type="button" data-adm="user-act" data-id="${u.id}" data-act="${u.exempt ? 'exempt_off' : 'exempt_on'}">${u.exempt ? '📌 Majburiy obunalarni tiklash' : '🕊 Majburiy obunalardan xalos qilish'}</button>`;
+      }
+    }
+    if (res.perms && res.perms.length) {
+      h += `<div class="label-row mt">🛡 Admin ruxsatlari</div>` + admPermButtons(u.id, res.perms);
+    }
+    if (perms.message) {
+      h +=
+        `<div class="label-row mt">✉️ Xabar yozish</div>` +
+        `<textarea class="textarea" id="admMsgText" rows="3" placeholder="Xabar matnini yozing..."></textarea>` +
+        `<button class="btn btn-primary btn-block" type="button" data-adm="msg-send" data-id="${u.id}">Yuborish</button>`;
+    }
+    if (res.texts && res.texts.length) {
+      h += `<div class="label-row mt">📝 So'nggi matnlar (${res.texts.length})</div><div class="card-mini adm-lines">` + esc(res.texts.map((t) => `${fmtDate(t.t)} — ${String(t.text || '').replace(/\s+/g, ' ').slice(0, 100)}`).join('\n')) + '</div>';
+    }
+    if (res.usage && res.usage.length) {
+      h += `<div class="label-row mt">📈 Xizmatlar tarixi (${res.usage.length})</div><div class="card-mini adm-lines">` + esc(res.usage.map((e) => `${fmtDate(e.t)} — ${e.label}${e.d ? ' — ' + String(e.d).replace(/\s+/g, ' ').slice(0, 80) : ''}`).join('\n')) + '</div>';
+    }
+    h += `<button class="btn btn-ghost btn-block" type="button" data-adm="user-back">← Ortga</button>`;
+    return h;
+  }
+
+  // --- Statistika / xizmatlar / limitlar ---
+  async function loadAdminStats() {
+    const res = await adminApi('stats');
+    $('sheetBody').innerHTML =
+      `<div class="card-mini adm-lines">${esc(res.summary)}</div>` +
+      `<div class="label-row">🕒 So'nggi kirish-chiqish</div>` +
+      `<div class="card-mini adm-lines">${esc((res.events || []).join('\n') || "Yozuvlar yo'q.")}</div>`;
+  }
+
+  async function loadAdminUsage() {
+    const res = await adminApi('usage');
+    const totals = (res.totals || []).map((x) => `• ${x.label}: ${x.n} ta (${x.users} foydalanuvchi)`).join('\n') || "Hozircha yo'q.";
+    $('sheetBody').innerHTML =
+      `<div class="card-mini adm-lines">Jami foydalanish: ${res.total} ta\n\n${esc(totals)}</div>` +
+      `<div class="label-row">🕒 So'nggi foydalanish</div>` +
+      `<div class="card-mini adm-lines">${esc((res.recent || []).join('\n') || "Yozuvlar yo'q.")}</div>`;
+  }
+
+  async function loadAdminLimits(force) {
+    const res = await adminApi('limits' + (force ? '?force=1' : ''));
+    $('sheetBody').innerHTML =
+      `<div class="card-mini adm-lines">${esc(res.text)}</div>` +
+      `<button class="btn btn-primary btn-block" type="button" data-adm="limits-refresh">🔄 Yangilash</button>`;
+  }
+
+  // --- Admin ruxsatlari ---
+  async function loadAdminAdmins() {
+    const res = await adminApi('admins');
+    const list = res.admins || [];
+    if (!list.length) {
+      sheetMsg("Hozircha adminlar yo'q. Admin tayinlash uchun «👥 Foydalanuvchilar» bo'limidan foydalanuvchini tanlang.");
+      return;
+    }
+    $('sheetBody').innerHTML =
+      `<div class="card-mini list-card" style="padding:0 14px">` +
+      list
+        .map(
+          (a) =>
+            `<button class="list-row adm-row" type="button" data-adm="admin-open" data-id="${a.id}">` +
+            `<div class="list-ic">🛡</div>` +
+            `<div class="list-main"><div class="list-title">${esc(a.name)}</div><div class="list-sub">${a.perms.filter((p) => p.granted).length} ta ruxsat yoqilgan</div></div>` +
+            `<div class="list-amt muted">›</div>` +
+            `</button>`
+        )
+        .join('') +
+      '</div>';
+  }
+
+  async function openAdminPerms(id) {
+    openSheet('🛡 Admin ruxsatlari', '<div class="empty">⏳ Yuklanmoqda...</div>');
+    try {
+      const res = await adminApi('admins');
+      const a = (res.admins || []).find((x) => x.id === Number(id));
+      if (!a) {
+        sheetMsg('Admin topilmadi.', true);
+        return;
+      }
+      $('sheetBody').innerHTML =
+        `<div class="card-mini adm-lines">${esc(a.name)}\nID: ${a.id}</div>` +
+        `<div class="label-row">Ruxsatni yoqish yoki o'chirish uchun ustiga bosing</div>` +
+        admPermButtons(a.id, a.perms) +
+        `<div class="hint">Yangi ruxsat berilganda adminga «📨 Admindan xabar» yuboriladi.</div>` +
+        `<button class="btn btn-ghost btn-block" type="button" data-adm="admins-list">← Adminlar ro'yxati</button>`;
+    } catch (e) {
+      sheetMsg(e.message || 'Yuklab bo\'lmadi.', true);
+    }
+  }
+
+  // --- E'lon ---
+  function loadAdminBroadcast() {
+    $('sheetBody').innerHTML =
+      `<div class="card-mini muted small">E'lon barcha foydalanuvchilarga bot xabari sifatida boradi. Yuborilgach natija botga xabar qilib yuboriladi.</div>` +
+      `<div class="field"><label for="admBcText">E'lon matni</label><textarea class="textarea" id="admBcText" rows="5" placeholder="E'lon matnini yozing..."></textarea></div>` +
+      `<button class="btn btn-primary btn-block" type="button" data-adm="bc-send">📢 Yuborish</button>`;
+  }
+
+  // --- Majburiy obunalar ---
+  async function loadAdminChannels() {
+    const res = await adminApi('channels');
+    const list = res.channels || [];
+    let h = list.length
+      ? list
+          .map(
+            (c) =>
+              `<div class="pack-item" style="margin-bottom:8px"><div><div class="pack-name">${esc(c.title)}</div><div class="pack-price">${esc(c.link)}</div></div>` +
+              `<button class="btn btn-soft btn-sm" type="button" data-adm="ch-del" data-idx="${c.idx}">🗑</button></div>`
+          )
+          .join('')
+      : '<div class="empty">Hozircha majburiy obunalar yo\'q.</div>';
+    h +=
+      `<div class="field mt"><label for="admChLink">Yangi kanal havolasi</label><input class="input" id="admChLink" placeholder="https://t.me/kanal_nomi"></div>` +
+      `<button class="btn btn-primary btn-block" type="button" data-adm="ch-add">➕ Qo'shish</button>` +
+      `<div class="hint">Bot kanalda admin bo'lishi kerak.</div>`;
+    $('sheetBody').innerHTML = h;
+  }
+
+  // --- To'lov sozlamalari ---
+  async function loadAdminPay() {
+    const res = await adminApi('pay');
+    const packs = (res.packs || [])
+      .map(
+        (p) =>
+          `<div class="pack-item"><div><div class="pack-name">${fmtSom(p.chars)} belgi</div><div class="pack-price">${fmtSom(p.price)} so'm</div></div>` +
+          `<button class="btn btn-soft btn-sm" type="button" data-adm="pay-pack-del" data-idx="${p.idx}">🗑</button></div>`
+      )
+      .join('');
+    $('sheetBody').innerHTML =
+      `<div class="card-mini"><div class="label-row">💳 To'lov kartasi</div>` +
+      `<input class="input" id="admCard" value="${esc(res.card || '')}" placeholder="8600 1234 5678 9012">` +
+      `<button class="btn btn-primary btn-block" type="button" data-adm="pay-card">Saqlash</button></div>` +
+      `<div class="card-mini"><div class="label-row">📦 TTS paketlari</div><div class="pack-list">${packs}</div>` +
+      `<div class="field mt"><label for="admPackChars">Yangi paket: belgi soni</label><input class="input" id="admPackChars" type="number" inputmode="numeric" placeholder="1000"></div>` +
+      `<div class="field"><label for="admPackPrice">Narxi (so'm)</label><input class="input" id="admPackPrice" type="number" inputmode="numeric" placeholder="12000"></div>` +
+      `<button class="btn btn-soft btn-block" type="button" data-adm="pay-pack-add">➕ Paket qo'shish</button></div>` +
+      `<div class="card-mini"><div class="label-row">🎵 Ovoz almashtirish narxi (so'm)</div>` +
+      `<input class="input" id="admCoverPrice" type="number" inputmode="numeric" value="${Number(res.coverPrice) || 0}">` +
+      `<button class="btn btn-primary btn-block" type="button" data-adm="pay-cover">Saqlash</button></div>`;
+  }
+
+  // --- Hisob raqam orqali ---
+  function loadAdminAccount(profile) {
+    let h =
+      `<div class="adm-search">` +
+      `<input class="input" id="admAccNo" inputmode="numeric" placeholder="Hisob raqami (8 xona)" value="${profile ? esc(profile.no) : ''}">` +
+      `<button class="btn btn-soft btn-sm" type="button" data-adm="acc-lookup">🔎</button>` +
+      `</div>`;
+    if (profile) {
+      h +=
+        `<div class="card-mini adm-lines">👤 ${esc(profile.name)}${profile.username ? ' (@' + esc(profile.username) + ')' : ''}\n` +
+        `ID: ${profile.uid}\n` +
+        `💳 Hisob raqami: ${esc(profile.no || '—')}\n` +
+        `💵 Hisob raqamidagi pul: ${fmtSom(profile.balance)} so'm\n` +
+        `🎁 Referal hisobi: ${fmtSom(profile.referral)} so'm\n` +
+        `🚦 Holati: ${profile.blocked ? '🚫 vaqtincha bloklangan' : '✅ faol'}` +
+        `</div>` +
+        `<div class="field"><label for="admAccAmt">Hisob raqamga pul o'tkazish (so'm)</label><input class="input" id="admAccAmt" type="number" inputmode="numeric" placeholder="50000"></div>` +
+        `<button class="btn btn-primary btn-block" type="button" data-adm="acc-act" data-uid="${profile.uid}" data-act="add">💸 Pul o'tkazish</button>` +
+        `<button class="btn btn-soft btn-block" type="button" data-adm="acc-act" data-uid="${profile.uid}" data-act="block">${profile.blocked ? '✅ Blokdan chiqarish' : '🚫 Vaqtinchalik bloklash'}</button>` +
+        `<button class="btn btn-soft btn-block" type="button" data-adm="acc-act" data-uid="${profile.uid}" data-act="withdraw">📤 Oxirgi tushgan pulni yechish</button>`;
+    } else {
+      h += '<div class="hint">Foydalanuvchining hisob raqamini kiriting va 🔎 bosing.</div>';
+    }
+    $('sheetBody').innerHTML = h;
+  }
+
+  // --- Umumiy bosish handleri ---
+  async function adminClick(ev) {
+    const t = ev.target.closest('[data-adm]');
+    if (!t || t.disabled) return;
+    const act = t.dataset.adm;
+    if (!act) return;
+    const val = (id) => {
+      const el = $(id);
+      return el ? String(el.value || '').trim() : '';
+    };
+    const run = async (fn) => {
+      if (t.disabled) return;
+      t.disabled = true;
+      try {
+        await fn();
+      } catch (e) {
+        toast(e.message || 'Xatolik yuz berdi.', 'err');
+        t.disabled = false;
+      }
+    };
+    if (act === 'pending-decide') {
+      const kind = t.dataset.kind;
+      const ts = Number(t.dataset.t);
+      const approve = t.dataset.approve === '1';
+      return run(async () => {
+        const res = await adminApi('pending', { method: 'POST', json: { kind, t: ts, approve } });
+        toast(res.message || 'Bajarildi.', 'ok');
+        haptic('success');
+        await loadAdminPending();
+        loadMe().catch(() => {});
+      });
+    }
+    if (act === 'users-search') {
+      const pick = t.dataset.pick === '1';
+      const q = val('admUserQ');
+      return run(async () => {
+        S.admin.userQ = q;
+        if (pick) await loadAdminMessage(0, q);
+        else await loadAdminUsers(0, q);
+        const el = $('admUserQ');
+        if (el) el.value = q;
+      });
+    }
+    if (act === 'users-page') {
+      const page = Number(t.dataset.page) || 0;
+      const pick = t.dataset.pick === '1';
+      return run(async () => {
+        if (pick) await loadAdminMessage(page, null);
+        else await loadAdminUsers(page, null);
+      });
+    }
+    if (act === 'user-open') {
+      const id = Number(t.dataset.id);
+      return run(() => openAdminUser(id, S.admin.section === 'message' ? 'message' : 'users'));
+    }
+    if (act === 'user-back') {
+      const back = S.admin.userBack || 'users';
+      openSheet(ADMIN_TITLES[back] || 'Admin panel', '<div class="empty">⏳ Yuklanmoqda...</div>');
+      try {
+        if (back === 'message') await loadAdminMessage(0, null);
+        else await loadAdminUsers(S.admin.userPage || 0, null);
+      } catch (e) {
+        sheetMsg(e.message || 'Yuklab bo\'lmadi.', true);
+      }
+      return;
+    }
+    if (act === 'user-act') {
+      const id = Number(t.dataset.id);
+      const action = t.dataset.act;
+      return run(async () => {
+        const res = await adminApi('user', { method: 'POST', json: { id, action } });
+        toast(res.message || 'Bajarildi.', 'ok');
+        haptic('success');
+        await openAdminUser(id, S.admin.userBack || 'users');
+        loadMe().catch(() => {});
+      });
+    }
+    if (act === 'perm-toggle') {
+      const id = Number(t.dataset.id);
+      const perm = t.dataset.perm;
+      const grant = t.dataset.grant === '1';
+      return run(async () => {
+        const res = await adminApi('perms', { method: 'POST', json: { id, perm, grant } });
+        toast(res.message || 'Saqlandi.', 'ok');
+        haptic('success');
+        if (S.admin.section === 'perms') await openAdminPerms(id);
+        else await openAdminUser(id, S.admin.userBack || 'users');
+        loadMe().catch(() => {});
+      });
+    }
+    if (act === 'msg-pick') {
+      const id = Number(t.dataset.id);
+      const input = $('admMsgId');
+      if (input) {
+        input.value = String(id);
+        toast('Foydalanuvchi tanlandi: ID ' + id, 'ok');
+        const ta = $('admMsgText');
+        if (ta) ta.focus();
+      }
+      return;
+    }
+    if (act === 'msg-send') {
+      const id = t.dataset.id ? Number(t.dataset.id) : Number(val('admMsgId'));
+      const text = val('admMsgText');
+      if (!id) return toast('Foydalanuvchi ID sini kiriting yoki ro\'yxatdan tanlang.', 'err');
+      if (!text) return toast('Xabar matnini yozing.', 'err');
+      return run(async () => {
+        const res = await adminApi('message', { method: 'POST', json: { id, text } });
+        toast(res.message || 'Xabar yuborildi.', 'ok');
+        haptic('success');
+        const ta = $('admMsgText');
+        if (ta) ta.value = '';
+        t.disabled = false;
+      });
+    }
+    if (act === 'bc-send') {
+      const text = val('admBcText');
+      if (!text) return toast("E'lon matnini yozing.", 'err');
+      return run(async () => {
+        const res = await adminApi('broadcast', { method: 'POST', json: { text } });
+        toast(res.message || "E'lon yuborilmoqda.", 'ok');
+        haptic('success');
+        const ta = $('admBcText');
+        if (ta) ta.value = '';
+        t.disabled = false;
+      });
+    }
+    if (act === 'limits-refresh') {
+      return run(async () => {
+        openSheet(ADMIN_TITLES.limits, '<div class="empty">⏳ Yangilanmoqda...</div>');
+        await loadAdminLimits(true);
+      });
+    }
+    if (act === 'admins-list') {
+      openSheet(ADMIN_TITLES.perms, '<div class="empty">⏳ Yuklanmoqda...</div>');
+      try {
+        await loadAdminAdmins();
+      } catch (e) {
+        sheetMsg(e.message || 'Yuklab bo\'lmadi.', true);
+      }
+      return;
+    }
+    if (act === 'admin-open') {
+      const id = Number(t.dataset.id);
+      return run(() => openAdminPerms(id));
+    }
+    if (act === 'ch-add') {
+      const link = val('admChLink');
+      if (!link) return toast('Kanal havolasini kiriting.', 'err');
+      return run(async () => {
+        const res = await adminApi('channels', { method: 'POST', json: { action: 'add', link } });
+        toast(res.message || 'Kanal qo\'shildi.', 'ok');
+        haptic('success');
+        await loadAdminChannels();
+      });
+    }
+    if (act === 'ch-del') {
+      const idx = Number(t.dataset.idx);
+      return run(async () => {
+        const res = await adminApi('channels', { method: 'POST', json: { action: 'del', idx } });
+        toast(res.message || 'Kanal o\'chirildi.', 'ok');
+        haptic('success');
+        await loadAdminChannels();
+      });
+    }
+    if (act === 'pay-card') {
+      return run(async () => {
+        const res = await adminApi('pay', { method: 'POST', json: { action: 'card', card: val('admCard') } });
+        toast(res.message || 'Saqlandi.', 'ok');
+        haptic('success');
+        await loadAdminPay();
+      });
+    }
+    if (act === 'pay-pack-add') {
+      return run(async () => {
+        const res = await adminApi('pay', {
+          method: 'POST',
+          json: { action: 'pack_add', chars: val('admPackChars'), price: val('admPackPrice') },
+        });
+        toast(res.message || 'Paket qo\'shildi.', 'ok');
+        haptic('success');
+        await loadAdminPay();
+      });
+    }
+    if (act === 'pay-pack-del') {
+      const idx = Number(t.dataset.idx);
+      return run(async () => {
+        const res = await adminApi('pay', { method: 'POST', json: { action: 'pack_del', idx } });
+        toast(res.message || 'Paket o\'chirildi.', 'ok');
+        haptic('success');
+        await loadAdminPay();
+      });
+    }
+    if (act === 'pay-cover') {
+      return run(async () => {
+        const res = await adminApi('pay', { method: 'POST', json: { action: 'cover_price', price: val('admCoverPrice') } });
+        toast(res.message || 'Saqlandi.', 'ok');
+        haptic('success');
+        await loadAdminPay();
+      });
+    }
+    if (act === 'acc-lookup') {
+      const no = val('admAccNo');
+      if (!no) return toast('Hisob raqamini kiriting.', 'err');
+      return run(async () => {
+        const res = await adminApi('account?no=' + encodeURIComponent(no));
+        S.admin.accNo = no;
+        loadAdminAccount(res.profile);
+      });
+    }
+    if (act === 'acc-act') {
+      const uid = Number(t.dataset.uid);
+      const action = t.dataset.act;
+      const body = { uid, action };
+      if (action === 'add') {
+        const amount = val('admAccAmt');
+        if (!amount) return toast("Summani kiriting.", 'err');
+        body.amount = amount;
+      }
+      return run(async () => {
+        const res = await adminApi('account', { method: 'POST', json: body });
+        toast(res.message || 'Bajarildi.', 'ok');
+        haptic('success');
+        loadAdminAccount(res.profile);
+      });
+    }
   }
 
   // ---------- Boot ----------
