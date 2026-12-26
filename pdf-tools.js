@@ -95,6 +95,38 @@ export function pdfOcr(buffer) {
   return job;
 }
 
+// Rasmlarni har biri alohida A4 betga sig'dirib PDF yasaydi (mini ilova uchun)
+export function buildImagePdf(images, title) {
+  return new Promise((resolve, reject) => {
+    try {
+      const doc = new PDFDocument({
+        size: 'A4',
+        margins: { top: 0, bottom: 0, left: 0, right: 0 },
+        autoFirstPage: false,
+        info: { Title: title || 'Hujjat', Creator: 'Rasmdan PDF' },
+      });
+      const chunks = [];
+      doc.on('data', (c) => chunks.push(c));
+      doc.on('end', () => resolve(Buffer.concat(chunks)));
+      doc.on('error', reject);
+      const pw = 595.28;
+      const ph = 841.89;
+      const pad = 18;
+      for (const img of images) {
+        doc.addPage({ size: 'A4', margin: 0 });
+        const pic = doc.openImage(img.buf);
+        const scale = Math.min((pw - 2 * pad) / pic.width, (ph - 2 * pad) / pic.height);
+        const w = pic.width * scale;
+        const h = pic.height * scale;
+        doc.image(pic, (pw - w) / 2, (ph - h) / 2, { width: w, height: h });
+      }
+      doc.end();
+    } catch (e) {
+      reject(e);
+    }
+  });
+}
+
 // Har bir rasm matni alohida betga yoziladi; matn sig'masa PDF avtomatik keyingi betga o'tadi
 export function buildPdf(pagesText, title) {
   return new Promise((resolve, reject) => {

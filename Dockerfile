@@ -9,8 +9,9 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
-COPY index.js pdf-tools.js vocalcut.py ./
+COPY index.js pdf-tools.js vocalcut.py stemsplit.py ./
 COPY assets ./assets
+COPY webapp ./webapp
 COPY bin/yt-dlp ./bin/yt-dlp
 RUN chmod +x ./bin/yt-dlp
 

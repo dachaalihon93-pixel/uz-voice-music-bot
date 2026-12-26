@@ -11,7 +11,7 @@ for (const k of ['log', 'error']) {
 import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
   PDF_MAX_PAGES,
@@ -22,6 +22,7 @@ import {
   downloadTelegramFile,
   pdfOcr,
   buildPdf,
+  buildImagePdf,
 } from './pdf-tools.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -516,12 +517,12 @@ function buildSpokenText(text, charOpt, speedOpt) {
   return head.filter(Boolean).join(' ') + ' ' + t;
 }
 
-async function elevenTTS(text, userSettings, chatId) {
+async function elevenTTS(text, userSettings, chatId, voiceOverride) {
   const gender = GENDERS.find((g) => g.id === userSettings.gender) || GENDERS[1];
   const speedOpt = SPEEDS.find((s) => s.id === userSettings.speed) || SPEEDS[1];
   const charOpt = CHARACTERS.find((c) => c.id === userSettings.character) || CHARACTERS[0];
   const clone = chatId ? selectedClone(chatId) : null;
-  const voiceId = clone ? clone.id : (gender.voiceId || VOICE_ID);
+  const voiceId = voiceOverride || (clone ? clone.id : (gender.voiceId || VOICE_ID));
   const isV4 = MODEL_ID === 'eleven_v4' || MODEL_ID === 'eleven_v4_turbo';
   // v4 da tezlik va uslub regulyatorlari yo'q: tezlikni audio teg orqali beramiz
   const spokenText = isV4
@@ -563,13 +564,13 @@ async function elevenTTS(text, userSettings, chatId) {
   throw new Error('ElevenLabs: so\'rov qabul qilinmadi');
 }
 
-async function textToSpeech(text, chatId) {
-  const userSettings = getSettings(chatId);
+async function textToSpeech(text, chatId, voiceOverride, settingsOverride) {
+  const userSettings = { ...getSettings(chatId), ...(settingsOverride || {}) };
   if (AZURE_KEY && AZURE_REGION) {
     const plain = normalizeApostrophes(text).replace(TTS_TAG_RE, ' ').replace(/\s+/g, ' ').trim();
     return azureTTS(plain || text);
   }
-  return elevenTTS(text, userSettings, chatId);
+  return elevenTTS(text, userSettings, chatId, voiceOverride);
 }
 
 // ---------- Ovoz klonlash (ElevenLabs Instant Voice Cloning) ----------
@@ -3670,6 +3671,7 @@ const USAGE_FEATURES = {
   youtube: { label: '▶️ YouTube video' },
   youtube_music: { label: '🎵 YouTube video musiqasi' },
   voice_cover: { label: '🎵 Ovoz almashtirish' },
+  stems: { label: '🎼 Musiqa va ovozni ajratish' },
 };
 
 // Statistika tizimi qo'shilishidan oldingi foydalanuvchilar va ularning matnlari
@@ -8342,13 +8344,836 @@ async function pollLoop() {
 process.on('unhandledRejection', (e) => console.error('Unhandled:', e && e.message ? e.message : e));
 process.on('uncaughtException', (e) => console.error('Uncaught:', e && e.message ? e.message : e));
 
+// ---------- Telegram Mini App (Web App) ----------
+// Botning o'z HTTP serverida /app sahifasi va /api/app/* API'lari xizmat qiladi.
+// Foydalanuvchi Telegram WebApp initData orqali tekshiriladi (bot tokeni bilan HMAC).
+const WEBAPP_DIR = path.join(__dirname, 'webapp');
+const WEBAPP_DEV = process.env.WEBAPP_DEV === '1'; // faqat lokal sinov uchun
+const WEB_FILE_TTL_MS = 30 * 60 * 1000;
+const WEB_AUDIO_MAX_BYTES = 30 * 1024 * 1024;
+const WEB_IMG_MAX_BYTES = 15 * 1024 * 1024;
+const WEB_PDF_MAX_BYTES = 32 * 1024 * 1024;
+const WEB_TOPUP_MAX_BYTES = 14 * 1024 * 1024;
+const WEB_STEMS_MAX_SEC = 600;
+const webFiles = new Map(); // token -> { buf, mime, name, exp }
+const webJobs = new Map(); // jobId -> { id, uid, status, stage, error, files, created }
+const webTtsBusy = new Set();
+let webStemsChain = Promise.resolve();
+
+function webCleanup() {
+  const now = Date.now();
+  for (const [k, v] of webFiles) if (v.exp <= now) webFiles.delete(k);
+  for (const [k, j] of webJobs) if (now - j.created > 60 * 60 * 1000) webJobs.delete(k);
+}
+setInterval(webCleanup, 5 * 60 * 1000).unref();
+
+function webStoreFile(buf, mime, name, ttlMs = WEB_FILE_TTL_MS) {
+  const token = randomBytes(18).toString('hex');
+  webFiles.set(token, { buf, mime, name, exp: Date.now() + ttlMs });
+  return token;
+}
+
+function webJson(res, status, obj) {
+  const body = Buffer.from(JSON.stringify(obj));
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'content-length': body.length,
+  });
+  res.end(body);
+}
+
+function webReadBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let done = false;
+    req.on('data', (c) => {
+      if (done) return;
+      size += c.length;
+      if (size > limit) {
+        done = true;
+        reject(Object.assign(new Error('body_big'), { code: 'big' }));
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      if (!done) resolve(Buffer.concat(chunks));
+    });
+    req.on('error', (e) => {
+      if (!done) {
+        done = true;
+        reject(e);
+      }
+    });
+  });
+}
+
+async function webJsonBody(req, limit = 200000) {
+  const raw = await webReadBody(req, limit);
+  if (!raw.length) return {};
+  try {
+    const obj = JSON.parse(raw.toString('utf8'));
+    return obj && typeof obj === 'object' ? obj : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function webMultipartBoundary(req) {
+  const ct = String(req.headers['content-type'] || '');
+  if (!/^multipart\/form-data/i.test(ct)) return null;
+  const m = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(ct);
+  return m ? String(m[1] || m[2] || '').trim() : null;
+}
+
+function parseMultipart(buf, boundary) {
+  const fields = {};
+  const files = [];
+  const sep = Buffer.from('--' + boundary);
+  let pos = buf.indexOf(sep);
+  if (pos < 0) return { fields, files };
+  while (true) {
+    pos += sep.length;
+    if (buf[pos] === 45 && buf[pos + 1] === 45) break; // -- (oxiri)
+    if (buf[pos] === 13 && buf[pos + 1] === 10) pos += 2;
+    const headEnd = buf.indexOf('\r\n\r\n', pos);
+    if (headEnd < 0) break;
+    const head = buf.slice(pos, headEnd).toString('utf8');
+    const next = buf.indexOf(sep, headEnd + 4);
+    if (next < 0) break;
+    let dataEnd = next;
+    if (dataEnd - 2 >= headEnd + 4 && buf[dataEnd - 2] === 13 && buf[dataEnd - 1] === 10) dataEnd -= 2;
+    const data = buf.slice(headEnd + 4, dataEnd);
+    const nameM = /name="([^"]*)"/i.exec(head);
+    const fileM = /filename="([^"]*)"/i.exec(head);
+    const ctM = /content-type:\s*([^\r\n;]+)/i.exec(head);
+    if (nameM) {
+      const name = nameM[1];
+      if (fileM) {
+        files.push({
+          field: name,
+          filename: path.basename(fileM[1] || 'fayl').replace(/[\\/:*?"<>|]/g, '_'),
+          mime: ctM ? ctM[1].trim().toLowerCase() : 'application/octet-stream',
+          data,
+        });
+      } else {
+        fields[name] = data.toString('utf8');
+      }
+    }
+    pos = next;
+  }
+  return { fields, files };
+}
+
+function webImageKind(buf) {
+  if (buf && buf.length > 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return { mime: 'image/png', ext: 'png' };
+  }
+  if (buf && buf.length > 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { mime: 'image/jpeg', ext: 'jpg' };
+  }
+  return null;
+}
+
+// Telegram WebApp initData ni bot tokeni bilan tekshiradi (HMAC-SHA256)
+function validateTelegramInitData(initData, botToken) {
+  try {
+    if (!initData || !botToken) return null;
+    const params = new URLSearchParams(String(initData));
+    const hash = params.get('hash') || '';
+    if (!/^[0-9a-f]{64}$/i.test(hash)) return null;
+    params.delete('hash');
+    const pairs = [...params.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    const dataCheckString = pairs.map(([k, v]) => `${k}=${v}`).join('\n');
+    const secret = createHmac('sha256', 'WebAppData').update(botToken).digest();
+    const calc = createHmac('sha256', secret).update(dataCheckString).digest('hex');
+    const a = Buffer.from(calc, 'hex');
+    const b = Buffer.from(hash, 'hex');
+    if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
+    const authDate = Number(params.get('auth_date')) || 0;
+    if (!authDate || Date.now() / 1000 - authDate > 7 * 24 * 3600) return null;
+    let user = null;
+    try {
+      user = JSON.parse(params.get('user') || 'null');
+    } catch (e) {
+      user = null;
+    }
+    if (!user || !Number(user.id)) return null;
+    return { user, authDate };
+  } catch (e) {
+    return null;
+  }
+}
+
+async function webAuth(req) {
+  if (WEBAPP_DEV && req.headers['x-dev-uid']) {
+    const id = Number(req.headers['x-dev-uid']);
+    if (!id) return null;
+    const u = users.get(id) || { id, first_name: 'Sinov', username: 'dev' };
+    registerUser(u);
+    return { uid: id, user: u };
+  }
+  let raw = req.headers['x-telegram-init-data'] || '';
+  const authH = String(req.headers['authorization'] || '');
+  if (!raw && /^tma\s+/i.test(authH)) raw = authH.replace(/^tma\s+/i, '').trim();
+  const ok = validateTelegramInitData(Array.isArray(raw) ? raw[0] : raw, TOKEN);
+  if (!ok) return null;
+  registerUser(ok.user);
+  return { uid: Number(ok.user.id), user: ok.user };
+}
+
+function webServeFile(req, res, token) {
+  const f = webFiles.get(token);
+  if (!f || f.exp <= Date.now()) {
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end("Fayl topilmadi yoki muddati tugagan. Qayta urinib ko'ring.");
+    return;
+  }
+  const total = f.buf.length;
+  const headers = {
+    'content-type': f.mime,
+    'accept-ranges': 'bytes',
+    'cache-control': 'private, max-age=1800',
+    'content-disposition': `inline; filename*=UTF-8''${encodeURIComponent(f.name)}`,
+  };
+  const range = req.headers.range;
+  if (range) {
+    const m = /^bytes=(\d*)-(\d*)$/.exec(String(range));
+    if (m) {
+      let start = m[1] === '' ? Math.max(0, total - Number(m[2])) : Number(m[1]);
+      let end = m[1] !== '' && m[2] !== '' ? Math.min(total - 1, Number(m[2])) : total - 1;
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
+        res.writeHead(416, { 'content-range': `bytes */${total}` });
+        res.end();
+        return;
+      }
+      res.writeHead(206, {
+        ...headers,
+        'content-range': `bytes ${start}-${end}/${total}`,
+        'content-length': end - start + 1,
+      });
+      res.end(f.buf.slice(start, end + 1));
+      return;
+    }
+  }
+  res.writeHead(200, { ...headers, 'content-length': total });
+  res.end(f.buf);
+}
+
+async function webServeStatic(res, file, mime) {
+  try {
+    const buf = await fs.promises.readFile(path.join(WEBAPP_DIR, file));
+    res.writeHead(200, {
+      'content-type': mime,
+      'cache-control': 'no-cache',
+      'x-content-type-options': 'nosniff',
+      'content-length': buf.length,
+    });
+    res.end(buf);
+  } catch (e) {
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('Sahifa topilmadi');
+  }
+}
+
+async function webRequireSubscribed(res, uid) {
+  if (!channels.length) return true;
+  const ok = await checkSubscribed(uid).catch(() => false);
+  if (ok) return true;
+  webJson(res, 403, {
+    ok: false,
+    error: 'subscribe',
+    message: "Botdan foydalanish uchun kanal(lar)ga obuna bo'ling.",
+    channels: channels.map((c) => ({ title: c.title || 'Kanal', link: c.link })),
+  });
+  return false;
+}
+
+function webAccountPayload(uid, tgUser) {
+  const u = users.get(uid) || {};
+  const st = referralStats(uid);
+  const tx = [];
+  for (const d of accountDeposits) {
+    if (Number(d.uid) === uid) tx.push({ t: d.t, kind: 'deposit', title: "Hisobni to'ldirish", amount: Number(d.amount) || 0, status: d.status, method: d.method });
+  }
+  for (const t of accountTransfers) {
+    if (Number(t.uid) === uid) tx.push({ t: t.t, kind: 'transfer', title: "Referaldan o'tkazma", amount: Number(t.amount) || 0, status: 'approved' });
+  }
+  for (const w of accountWithdrawals) {
+    if (Number(w.uid) === uid) tx.push({ t: w.t, kind: 'withdraw', title: 'Hisobdan yechish', amount: -(Number(w.amount) || 0), status: 'approved' });
+  }
+  for (const p of ttsPurchases) {
+    if (Number(p.uid) === uid) tx.push({ t: p.t, kind: 'tts', title: `TTS paket — ${p.chars} belgi`, amount: -(Number(p.price) || 0), status: p.status, method: p.method });
+  }
+  for (const p of coverPurchases) {
+    if (Number(p.uid) === uid) tx.push({ t: p.t, kind: 'cover', title: "Ovoz almashtirish — 1 qo'shiq", amount: -(Number(p.price) || 0), status: p.status, method: p.method });
+  }
+  tx.sort((a, b) => b.t - a.t);
+  const cur = getSettings(uid);
+  const voices = [
+    ...GENDERS.map((g) => ({ id: 'builtin:' + g.id, name: builtinVoiceLabel(g), builtin: true, gender: g.id })),
+    ...userVoices(uid).map((v) => ({ id: v.id, name: v.name, builtin: false })),
+  ];
+  return {
+    ok: true,
+    user: {
+      id: uid,
+      first_name: u.first_name || (tgUser && tgUser.first_name) || '',
+      last_name: u.last_name || (tgUser && tgUser.last_name) || '',
+      username: u.username || (tgUser && tgUser.username) || '',
+      photo_url: (tgUser && tgUser.photo_url) || '',
+    },
+    account: {
+      no: accountNoFor(uid),
+      balance: accountBalance(uid),
+      referralBalance: availableBalance(uid),
+      referralStats: st,
+      spent: balanceSpent(uid),
+      withdrawn: withdrawnTotal(uid),
+      blocked: accountBlocked.has(uid),
+    },
+    tts: {
+      free: TTS_FREE_CHARS,
+      extra: ttsExtraChars.get(uid) || 0,
+      limit: ttsLimitFor(uid),
+      packs: ttsPacks.map((p, i) => ({ idx: i, chars: p.chars, price: p.price })),
+    },
+    cover: {
+      price: coverPrice,
+      trialsLeft: coverTrialLeft(uid),
+      credits: coverCredits.get(uid) || 0,
+      free: coverIsFree(uid),
+      maxMb: COVER_MAX_MB,
+    },
+    deposit: {
+      amounts: DEPOSIT_AMOUNTS,
+      card: paymentCard,
+      pending: accountDeposits
+        .filter((d) => Number(d.uid) === uid && d.status === 'pending')
+        .map((d) => ({ t: d.t, amount: d.amount, account: d.account })),
+    },
+    voices,
+    settings: { speed: cur.speed, gender: cur.gender, character: cur.character },
+    speeds: SPEEDS.map((s) => ({ id: s.id, label: s.label })),
+    characters: CHARACTERS.map((c) => ({ id: c.id, label: c.label })),
+    tx: tx.slice(0, 40),
+    promo: PROMO_BOT,
+  };
+}
+
+function probeChannels(file) {
+  return new Promise((resolve) => {
+    execFile(
+      'ffprobe',
+      ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=channels', '-of', 'default=nw=1:nk=1', file],
+      { timeout: 30000 },
+      (err, stdout) => {
+        const n = Number(String(stdout || '').trim());
+        resolve(!err && Number.isFinite(n) ? n : 0);
+      }
+    );
+  });
+}
+
+function webStemsErrorText(e) {
+  const code = e && e.code;
+  if (code === 'mono') return "Bu qo'shiq bitta kanalli (mono). Ajratish uchun stereo qo'shiq yuklang.";
+  if (code === 'bad_audio') return "Audio faylni o'qib bo'lmadi. MP3 yoki M4A fayl yuklang.";
+  if (code === 'short') return "Tanlangan qism juda qisqa. Kamida 3 soniya bo'lsin.";
+  if (code === 'big') return 'Fayl juda katta. 30 MB dan kichik audio yuklang.';
+  return "Ajratib bo'lmadi. Qayta urinib ko'ring.";
+}
+
+function webStemBaseName(name) {
+  const base = String(name || '')
+    .replace(/\.[a-z0-9]{1,6}$/i, '')
+    .replace(/[^\p{L}\p{N}]+/gu, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 30);
+  return base || 'qoshiq';
+}
+
+// Ajratish ishi: bitta vaqtda bitta ish bajariladi (Render bepul CPU xotirasi uchun)
+async function webRunStemsJob(job, buf, origName, opts) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stems-'));
+  try {
+    job.status = 'processing';
+    job.stage = 'probe';
+    const src = path.join(dir, 'input');
+    fs.writeFileSync(src, buf);
+    const ch = await probeChannels(src);
+    if (ch && ch < 2) throw Object.assign(new Error('mono_audio'), { code: 'mono' });
+    const dur = await probeDurSafe(src);
+    if (!dur) throw Object.assign(new Error('bad_audio'), { code: 'bad_audio' });
+    let start = Number(opts.start);
+    if (!Number.isFinite(start) || start < 0) start = 0;
+    if (start >= dur - 3) start = 0;
+    let end = Number(opts.end);
+    if (!Number.isFinite(end) || end <= 0 || end > dur) end = dur;
+    if (end - start < 3) throw Object.assign(new Error('short'), { code: 'short' });
+    if (end - start > WEB_STEMS_MAX_SEC) end = start + WEB_STEMS_MAX_SEC;
+    job.stage = 'cut';
+    const wavO = path.join(dir, 'orig.wav');
+    await ffRun([
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-ss', start.toFixed(3), '-t', (end - start).toFixed(3), '-i', src,
+      '-vn', '-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le', wavO,
+    ], 600000);
+    job.stage = 'split';
+    const wavV = path.join(dir, 'voc.wav');
+    const wavM = path.join(dir, 'mus.wav');
+    await pyRun([path.join(__dirname, 'stemsplit.py'), wavO, wavV, wavM], 600000);
+    job.stage = 'encode';
+    const mode = ['both', 'vocals', 'music'].includes(opts.mode) ? opts.mode : 'both';
+    const base = webStemBaseName(origName);
+    const files = {};
+    const parts = [
+      ['vocals', wavV, 'vokal'],
+      ['music', wavM, 'musiqa'],
+    ];
+    for (const [key, wav, label] of parts) {
+      if (mode !== 'both' && mode !== key) continue;
+      const mp3 = path.join(dir, key + '.mp3');
+      await ffRun(['-y', '-hide_banner', '-loglevel', 'error', '-i', wav, '-vn', '-ar', '44100', '-b:a', '192k', mp3], 300000);
+      const b = fs.readFileSync(mp3);
+      const fname = `${label}-${base}.mp3`;
+      files[key] = {
+        url: '/api/app/file/' + webStoreFile(b, 'audio/mpeg', fname),
+        name: fname,
+        size: b.length,
+      };
+    }
+    job.files = files;
+    job.duration = Math.round((end - start) * 10) / 10;
+    job.status = 'done';
+    job.stage = 'done';
+    addUsage(job.uid, 'stems', `${base} — ${Math.round(end - start)} soniya`);
+    scheduleSave();
+  } catch (e) {
+    console.error('Stems xato:', e.message);
+    job.status = 'error';
+    job.stage = 'error';
+    job.error = webStemsErrorText(e);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function webHandleApi(req, res, url) {
+  const p = url.pathname;
+  if (p.startsWith('/api/app/file/') && req.method === 'GET') {
+    return webServeFile(req, res, p.slice('/api/app/file/'.length));
+  }
+  const auth = await webAuth(req);
+  if (!auth) {
+    return webJson(res, 401, { ok: false, error: 'auth', message: "Ilovani Telegram orqali oching." });
+  }
+  const uid = auth.uid;
+  if (isBlocked(uid)) {
+    return webJson(res, 403, { ok: false, error: 'blocked', message: 'Siz botdan bloklangansiz.' });
+  }
+
+  try {
+    // --- Profil va hisob ma'lumotlari ---
+    if (p === '/api/app/me' && req.method === 'GET') {
+      return webJson(res, 200, webAccountPayload(uid, auth.user));
+    }
+
+    // --- Matndan ovozga (TTS) ---
+    if (p === '/api/app/tts' && req.method === 'POST') {
+      if (!(await webRequireSubscribed(res, uid))) return;
+      const body = await webJsonBody(req, 100000);
+      const text = String(body.text || '').trim();
+      if (!text) return webJson(res, 400, { ok: false, error: 'empty', message: "Matn bo'sh. Matn yozing." });
+      if (ttsCharCount(text) > 5000) {
+        return webJson(res, 400, { ok: false, error: 'long', message: 'Matn juda uzun. 5 000 belgigacha yozing.' });
+      }
+      const len = ttsCharCount(text);
+      const extra = ttsExtraChars.get(uid) || 0;
+      if (len > TTS_FREE_CHARS + extra) {
+        return webJson(res, 402, {
+          ok: false,
+          error: 'limit',
+          message: `Matn ${len} belgi. Limit: ${ttsLimitFor(uid)} belgi. Paket sotib oling yoki matnni qisqartiring.`,
+          len,
+          free: TTS_FREE_CHARS,
+          extra,
+          limit: ttsLimitFor(uid),
+        });
+      }
+      const voiceReq = String(body.voice || '');
+      let voiceOverride = null;
+      if (voiceReq.startsWith('builtin:')) {
+        const g = GENDERS.find((x) => x.id === voiceReq.slice('builtin:'.length));
+        if (!g) return webJson(res, 400, { ok: false, error: 'voice', message: 'Ovoz topilmadi.' });
+        voiceOverride = g.voiceId;
+      } else if (voiceReq) {
+        const v = userVoices(uid).find((x) => x.id === voiceReq);
+        if (!v) return webJson(res, 400, { ok: false, error: 'voice', message: 'Bu ovoz sizda topilmadi.' });
+        voiceOverride = v.id;
+      }
+      const cur = getSettings(uid);
+      const speed = SPEEDS.some((x) => x.id === body.speed) ? body.speed : cur.speed;
+      const character = CHARACTERS.some((x) => x.id === body.character) ? body.character : cur.character;
+      if (webTtsBusy.has(uid)) {
+        return webJson(res, 409, { ok: false, error: 'busy', message: 'Oldingi ovoz tayyorlanmoqda. Biroz kuting.' });
+      }
+      webTtsBusy.add(uid);
+      try {
+        const audio = await textToSpeech(text, uid, voiceOverride, { speed, character });
+        const over = Math.max(0, len - TTS_FREE_CHARS);
+        chargeTtsExtra(uid, over);
+        addHistory(uid, { t: Date.now(), text, s: { ...getSettings(uid), speed, character } });
+        addUsage(uid, 'tts', text.slice(0, 120));
+        scheduleSave();
+        const isOgg = audio.length > 4 && audio.slice(0, 4).toString('latin1') === 'OggS';
+        const fname = isOgg ? 'ovoz.ogg' : 'ovoz.mp3';
+        const token = webStoreFile(audio, isOgg ? 'audio/ogg' : 'audio/mpeg', fname);
+        return webJson(res, 200, {
+          ok: true,
+          url: '/api/app/file/' + token,
+          filename: fname,
+          used: len,
+          over,
+          extraLeft: ttsExtraChars.get(uid) || 0,
+          limit: ttsLimitFor(uid),
+        });
+      } catch (e) {
+        console.error('WebApp TTS xato:', e.message);
+        const quota = /quota_exceeded|quota|credits|limit/i.test(e.message || '');
+        return webJson(res, 502, {
+          ok: false,
+          error: 'tts',
+          message: quota ? "Ovoz xizmatining limiti tugagan. Keyinroq urinib ko'ring." : "Ovoz tayyorlanmadi. Qayta urinib ko'ring.",
+        });
+      } finally {
+        webTtsBusy.delete(uid);
+      }
+    }
+
+    // --- TTS paketini hisob raqamidagi puldan sotib olish ---
+    if (p === '/api/app/buy/tts' && req.method === 'POST') {
+      const body = await webJsonBody(req);
+      if (accountBlocked.has(uid)) {
+        return webJson(res, 403, { ok: false, error: 'blocked_account', message: 'Hisob raqamingiz vaqtincha bloklangan.' });
+      }
+      const pack = ttsPackAt(body.idx);
+      const acc = accountBalance(uid);
+      if (acc < pack.price) {
+        return webJson(res, 402, {
+          ok: false,
+          error: 'balance',
+          message: `Hisobingizda yetarli pul yo'q. Hisob: ${fmtSom(acc)} so'm, paket narxi: ${fmtSom(pack.price)} so'm.`,
+          balance: acc,
+        });
+      }
+      const w = { t: Date.now(), uid, chars: pack.chars, price: pack.price, status: 'approved', method: 'account' };
+      ttsPurchases.push(w);
+      if (ttsPurchases.length > 5000) ttsPurchases.splice(0, ttsPurchases.length - 5000);
+      ttsExtraChars.set(uid, (ttsExtraChars.get(uid) || 0) + pack.chars);
+      scheduleSave();
+      const balLeft = accountBalance(uid);
+      const bu = users.get(uid);
+      notifyPaymentAdmins(
+        `💵 Hisobdan paket sotib olindi (Mini App)\n\n` +
+          `👤 Kimdan: ${bu ? userLabel(bu) : 'Nomsiz'}\n` +
+          `🆔 ID: ${uid}\n` +
+          `📦 Paket: ${pack.chars} belgi — ${fmtSom(pack.price)} so'm\n` +
+          `💵 Hisobdan ayrildi: ${fmtSom(pack.price)} so'm\n` +
+          `📊 Qolgan hisob: ${fmtSom(balLeft)} so'm\n` +
+          `🕒 Vaqt: ${fmtUz(w.t)}`
+      ).catch(() => {});
+      return webJson(res, 200, {
+        ok: true,
+        message: `+${pack.chars} belgi qo'shildi.`,
+        extraLeft: ttsExtraChars.get(uid) || 0,
+        limit: ttsLimitFor(uid),
+        balance: balLeft,
+      });
+    }
+
+    // --- Ovoz almashtirishni hisobdan sotib olish ---
+    if (p === '/api/app/buy/cover' && req.method === 'POST') {
+      if (accountBlocked.has(uid)) {
+        return webJson(res, 403, { ok: false, error: 'blocked_account', message: 'Hisob raqamingiz vaqtincha bloklangan.' });
+      }
+      const acc = accountBalance(uid);
+      if (acc < coverPrice) {
+        return webJson(res, 402, {
+          ok: false,
+          error: 'balance',
+          message: `Hisobingizda yetarli pul yo'q. Hisob: ${fmtSom(acc)} so'm, narx: ${fmtSom(coverPrice)} so'm.`,
+          balance: acc,
+        });
+      }
+      const w = { t: Date.now(), uid, price: coverPrice, status: 'approved', method: 'account' };
+      coverPurchases.push(w);
+      if (coverPurchases.length > 5000) coverPurchases.splice(0, coverPurchases.length - 5000);
+      coverCredits.set(uid, (coverCredits.get(uid) || 0) + 1);
+      scheduleSave();
+      const balLeft = accountBalance(uid);
+      const bu = users.get(uid);
+      notifyPaymentAdmins(
+        `💵 Hisobdan ovoz almashtirish sotib olindi (Mini App)\n\n` +
+          `👤 Kimdan: ${bu ? userLabel(bu) : 'Nomsiz'}\n` +
+          `🆔 ID: ${uid}\n` +
+          `🎵 Xizmat: Ovoz almashtirish — 1 qo'shiq\n` +
+          `💵 Hisobdan ayrildi: ${fmtSom(w.price)} so'm\n` +
+          `📊 Qolgan hisob: ${fmtSom(balLeft)} so'm\n` +
+          `🕒 Vaqt: ${fmtUz(w.t)}`
+      ).catch(() => {});
+      return webJson(res, 200, {
+        ok: true,
+        message: '+1 ta ovoz almashtirish qo\'shildi. Botda «🎵 Ovoz almashtirish» bo\'limidan foydalaning.',
+        credits: coverCredits.get(uid) || 0,
+        balance: balLeft,
+      });
+    }
+
+    // --- Hisobni to'ldirish: chekni Mini App ichida yuborish ---
+    if (p === '/api/app/topup' && req.method === 'POST') {
+      const boundary = webMultipartBoundary(req);
+      if (!boundary) return webJson(res, 400, { ok: false, error: 'format', message: "So'rov formati noto'g'ri." });
+      const raw = await webReadBody(req, WEB_TOPUP_MAX_BYTES);
+      const { fields, files } = parseMultipart(raw, boundary);
+      const amount = Math.floor(Number(String(fields.amount || '').replace(/\D/g, '')));
+      if (!amount || amount < 1000 || amount > 50000000) {
+        return webJson(res, 400, { ok: false, error: 'amount', message: "Summa noto'g'ri. Kamida 1 000 so'm kiriting." });
+      }
+      if (accountBlocked.has(uid)) {
+        return webJson(res, 403, { ok: false, error: 'blocked_account', message: 'Hisob raqamingiz vaqtincha bloklangan.' });
+      }
+      if (!paymentCard) {
+        return webJson(res, 400, { ok: false, error: 'card', message: "To'lov kartasi hali qo'shilmagan. Admin bilan bog'laning." });
+      }
+      const img = files.find((f) => f.field === 'receipt' || f.data.length > 0);
+      if (!img || !img.data.length) {
+        return webJson(res, 400, { ok: false, error: 'receipt', message: "To'lov chekini rasm qilib yuklang." });
+      }
+      const kind = webImageKind(img.data);
+      if (!kind) {
+        return webJson(res, 400, { ok: false, error: 'receipt', message: "Chek rasmi JPG yoki PNG bo'lsin." });
+      }
+      if (img.data.length > WEB_IMG_MAX_BYTES) {
+        return webJson(res, 400, { ok: false, error: 'receipt', message: 'Chek rasmi juda katta (15 MB gacha).' });
+      }
+      const now = Date.now();
+      const w = { t: now, uid, account: accountNoFor(uid), amount, status: 'pending', method: 'card' };
+      mergeAccountDeposit(w);
+      scheduleSave();
+      const u = users.get(uid);
+      const cap =
+        `💳 To'lov cheki (Mini App)\n\n` +
+        `👤 Kimdan: ${u ? userLabel(u) : 'Nomsiz'}\n` +
+        `🆔 ID: ${uid}\n` +
+        `💳 Hisob raqami: ${w.account}\n` +
+        `💰 Nima uchun: Hisob raqamini to'ldirish\n` +
+        `💵 Summa: ${fmtSom(w.amount)} so'm\n` +
+        `🕒 Vaqt: ${fmtUz(w.t)}`;
+      const markup = {
+        reply_markup: {
+          inline_keyboard: [[
+            { text: '✅ Tasdiqlash', callback_data: `depok:${w.t}` },
+            { text: '❌ Rad etish', callback_data: `deprej:${w.t}` },
+          ]],
+        },
+      };
+      const adminIds = new Set([SUPER_ADMIN, ...admins.keys()]);
+      for (const aid of adminIds) {
+        if (Number(aid) === uid) continue;
+        try {
+          await bot.sendPhoto(aid, img.data, { caption: cap, ...markup }, { filename: 'chek.' + kind.ext, contentType: kind.mime });
+        } catch (e) {
+          console.error('Mini App chek yuborish xato:', aid, e.message);
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      return webJson(res, 200, {
+        ok: true,
+        message: "Chek adminlarga yuborildi. Tasdiqlangach balansingiz to'ladi.",
+        deposit: { t: w.t, amount: w.amount, account: w.account, status: 'pending' },
+      });
+    }
+
+    // --- Qo'shiqdan vokal va musiqani ajratish (ElevenLabs kreditisiz) ---
+    if (p === '/api/app/stems' && req.method === 'POST') {
+      if (!(await webRequireSubscribed(res, uid))) return;
+      const boundary = webMultipartBoundary(req);
+      if (!boundary) return webJson(res, 400, { ok: false, error: 'format', message: "So'rov formati noto'g'ri." });
+      let raw;
+      try {
+        raw = await webReadBody(req, WEB_AUDIO_MAX_BYTES + 1024 * 1024);
+      } catch (e) {
+        if (e.code === 'big') return webJson(res, 413, { ok: false, error: 'big', message: 'Fayl juda katta. 30 MB dan kichik audio yuklang.' });
+        throw e;
+      }
+      const { fields, files } = parseMultipart(raw, boundary);
+      const audio = files.find((f) => f.field === 'audio') || files[0];
+      if (!audio || !audio.data.length) {
+        return webJson(res, 400, { ok: false, error: 'no_audio', message: 'Audio fayl yuklang.' });
+      }
+      if (audio.data.length > WEB_AUDIO_MAX_BYTES) {
+        return webJson(res, 413, { ok: false, error: 'big', message: 'Fayl juda katta. 30 MB dan kichik audio yuklang.' });
+      }
+      const jobId = randomBytes(12).toString('hex');
+      const job = { id: jobId, uid, status: 'queued', stage: 'queued', error: null, files: null, created: Date.now() };
+      webJobs.set(jobId, job);
+      const opts = { start: fields.start, end: fields.end, mode: fields.mode };
+      const run = () => webRunStemsJob(job, audio.data, audio.filename, opts);
+      webStemsChain = webStemsChain.then(run, run).then(() => {}, () => {});
+      return webJson(res, 200, { ok: true, jobId });
+    }
+
+    if (p.startsWith('/api/app/stems/') && req.method === 'GET') {
+      const id = p.slice('/api/app/stems/'.length);
+      const job = webJobs.get(id);
+      if (!job || job.uid !== uid) {
+        return webJson(res, 404, { ok: false, error: 'job', message: 'Ish topilmadi. Qayta yuboring.' });
+      }
+      return webJson(res, 200, {
+        ok: true,
+        status: job.status,
+        stage: job.stage,
+        error: job.error || null,
+        files: job.files || null,
+        duration: job.duration || null,
+      });
+    }
+
+    // --- Rasmlarni PDF ga aylantirish ---
+    if (p === '/api/app/pdf/images' && req.method === 'POST') {
+      if (!(await webRequireSubscribed(res, uid))) return;
+      const boundary = webMultipartBoundary(req);
+      if (!boundary) return webJson(res, 400, { ok: false, error: 'format', message: "So'rov formati noto'g'ri." });
+      let raw;
+      try {
+        raw = await webReadBody(req, WEB_PDF_MAX_BYTES + 1024 * 1024);
+      } catch (e) {
+        if (e.code === 'big') return webJson(res, 413, { ok: false, error: 'big', message: 'Rasmlar juda katta. 30 MB gacha yuklang.' });
+        throw e;
+      }
+      const { fields, files } = parseMultipart(raw, boundary);
+      const imgs = files.filter((f) => f.field === 'images' || f.field === 'image' || f.field === 'files');
+      if (!imgs.length) return webJson(res, 400, { ok: false, error: 'no_images', message: 'Kamida bitta rasm yuklang.' });
+      if (imgs.length > PDF_MAX_PAGES) {
+        return webJson(res, 400, { ok: false, error: 'many', message: `Bir PDF ga eng ko'pi ${PDF_MAX_PAGES} ta rasm yuklash mumkin.` });
+      }
+      const pages = [];
+      for (const f of imgs) {
+        const kind = webImageKind(f.data);
+        if (!kind) return webJson(res, 400, { ok: false, error: 'image', message: 'Faqat JPG yoki PNG rasmlar qabul qilinadi.' });
+        if (f.data.length > WEB_IMG_MAX_BYTES) {
+          return webJson(res, 400, { ok: false, error: 'image', message: 'Bitta rasm 15 MB dan kichik bo\'lsin.' });
+        }
+        pages.push({ buf: f.data, mime: kind.mime });
+      }
+      const name = cleanPdfName(fields.title) || 'Hujjat';
+      let pdf;
+      try {
+        pdf = await buildImagePdf(pages, name);
+      } catch (e) {
+        console.error('WebApp PDF xato:', e.message);
+        return webJson(res, 500, { ok: false, error: 'pdf', message: "PDF tayyorlab bo'lmadi. Qayta urinib ko'ring." });
+      }
+      const fname = `${name}.pdf`;
+      const token = webStoreFile(pdf, 'application/pdf', fname);
+      addUsage(uid, 'pdf', `${fname} — ${pages.length} bet (Mini App)`);
+      scheduleSave();
+      return webJson(res, 200, {
+        ok: true,
+        url: '/api/app/file/' + token,
+        filename: fname,
+        pages: pages.length,
+        size: pdf.length,
+      });
+    }
+
+    // --- Matnni PDF ga aylantirish ---
+    if (p === '/api/app/pdf/text' && req.method === 'POST') {
+      if (!(await webRequireSubscribed(res, uid))) return;
+      const body = await webJsonBody(req, 300000);
+      const text = normalizeApostrophes(String(body.text || '')).replace(/\r\n?/g, '\n').trim();
+      if (!text) return webJson(res, 400, { ok: false, error: 'empty', message: "Matn bo'sh. Matn yozing." });
+      if (text.length > 30000) {
+        return webJson(res, 400, { ok: false, error: 'long', message: 'Matn juda uzun. 30 000 belgigacha yozing.' });
+      }
+      const name = cleanPdfName(body.title) || 'Matn';
+      let pdf;
+      try {
+        pdf = await buildPdf([text], name);
+      } catch (e) {
+        console.error('WebApp matn PDF xato:', e.message);
+        return webJson(res, 500, { ok: false, error: 'pdf', message: "PDF tayyorlab bo'lmadi. Qayta urinib ko'ring." });
+      }
+      const pageCount = (pdf.toString('latin1').match(/\/Type\s*\/Page[^s]/g) || []).length || 1;
+      const fname = `${name}.pdf`;
+      const token = webStoreFile(pdf, 'application/pdf', fname);
+      addUsage(uid, 'pdf', `${fname} — ${pageCount} bet (Mini App, matn)`);
+      scheduleSave();
+      return webJson(res, 200, { ok: true, url: '/api/app/file/' + token, filename: fname, pages: pageCount, size: pdf.length });
+    }
+
+    return webJson(res, 404, { ok: false, error: 'not_found', message: 'Topilmadi.' });
+  } catch (e) {
+    console.error('WebApp API xato:', e.message);
+    if (e && e.code === 'big') {
+      return webJson(res, 413, { ok: false, error: 'big', message: 'Fayl juda katta.' });
+    }
+    if (!res.headersSent) {
+      return webJson(res, 500, { ok: false, error: 'server', message: "Server xatosi. Qayta urinib ko'ring." });
+    }
+  }
+}
+
+const WEB_STATIC = {
+  '/': ['index.html', 'text/html; charset=utf-8'],
+  '/app': ['index.html', 'text/html; charset=utf-8'],
+  '/app/': ['index.html', 'text/html; charset=utf-8'],
+  '/app/index.html': ['index.html', 'text/html; charset=utf-8'],
+  '/app/app.css': ['app.css', 'text/css; charset=utf-8'],
+  '/app/app.js': ['app.js', 'application/javascript; charset=utf-8'],
+};
+
+async function webHandleRequest(req, res) {
+  let url;
+  try {
+    url = new URL(req.url || '/', 'http://localhost');
+  } catch (e) {
+    res.writeHead(400, { 'content-type': 'text/plain' });
+    res.end('bad');
+    return;
+  }
+  const p = url.pathname;
+  try {
+    if (p.startsWith('/api/app/')) {
+      await webHandleApi(req, res, url);
+      return;
+    }
+    const st = WEB_STATIC[p];
+    if (st && (req.method === 'GET' || req.method === 'HEAD')) {
+      await webServeStatic(res, st[0], st[1]);
+      return;
+    }
+    // Boshqa yo'llar (healthz va h.k.) — avvalgidek "ok" javobi
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end('ok');
+  } catch (e) {
+    console.error('HTTP xato:', e.message);
+    if (!res.headersSent) {
+      res.writeHead(500, { 'content-type': 'text/plain' });
+      res.end('error');
+    }
+  }
+}
+
 // Render kabi bepul hostinglar uchun kichik HTTP server: xizmat uxlab qolmasligi uchun
 const PORT = Number(process.env.PORT) || 0;
 if (PORT) {
   http
     .createServer((req, res) => {
-      res.writeHead(200, { 'content-type': 'text/plain' });
-      res.end('ok');
+      webHandleRequest(req, res);
     })
     .listen(PORT, '0.0.0.0', () => console.log('HTTP server port:', PORT));
   const selfUrl = process.env.RENDER_EXTERNAL_URL;
