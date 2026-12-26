@@ -935,7 +935,7 @@ async function probeDurSafe(file) {
 // Qo'shiqni ikkita faylga aylantiradi:
 //  voiceBuf — faqat yangi ovoz (musiqa olib tashlangan)
 //  mixBuf  — yangi ovoz + asl musiqa (ohang saqlanadi)
-async function convertCoverFull(inputBuf, voiceId) {
+async function convertCoverFull(inputBuf, voiceId, needMix = true) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cover-'));
   try {
     const src = path.join(dir, 'input');
@@ -984,11 +984,15 @@ async function convertCoverFull(inputBuf, voiceId) {
       }
       if (!vocalsOk) throw Object.assign(new Error('vocal_fail'), { code: 'vocal' });
       // 2) Yangi ovozni faqat vokalga qo'llaymiz
+      console.log(`Cover: vokal ajratildi (${i + 1}/${total})`);
       const newVoiceRaw = path.join(dir, `newv${i}.mp3`);
       fs.writeFileSync(newVoiceRaw, await elevenVoiceChanger(fs.readFileSync(vocal), voiceId));
+      console.log(`Cover: ovoz almashtirildi (${i + 1}/${total})`);
       const voicePart = path.join(dir, `voice${i}.mp3`);
       await ffRun(['-y', '-hide_banner', '-loglevel', 'error', '-i', newVoiceRaw, '-vn', '-map_metadata', '-1', '-ar', '44100', '-ac', '1', '-b:a', '128k', voicePart]);
       voiceParts.push(voicePart);
+      // Faqat ovoz kerak bo'lsa, musiqa tayyorlash (og'ir va sekin) o'tkazib yuboriladi
+      if (!needMix) continue;
       // 3) Musiqa bilan variant: asl qo'shiqdan vokalni spektral niqoblash bilan olib tashlab,
       //    yangi ovoz bilan qo'shamiz. (Fazada ayirish ishonchli emas — asl ovoz qolib ketadi.)
       const mixPart = path.join(dir, `mix${i}.mp3`);
@@ -1026,6 +1030,7 @@ async function convertCoverFull(inputBuf, voiceId) {
         await ffRun(['-y', '-hide_banner', '-loglevel', 'error', '-i', newVoiceRaw, '-vn', '-ar', '44100', '-ac', '2', '-b:a', '128k', mixPart]);
       }
       mixParts.push(mixPart);
+      console.log(`Cover: musiqa bilan variant tayyor (${i + 1}/${total})`);
     }
     const joinParts = async (files, outName) => {
       if (files.length === 1) return fs.readFileSync(files[0]);
@@ -1036,7 +1041,7 @@ async function convertCoverFull(inputBuf, voiceId) {
       return fs.readFileSync(joined);
     };
     const voiceBuf = await joinParts(voiceParts, 'voice-final.mp3');
-    const mixBuf = await joinParts(mixParts, 'mix-final.mp3');
+    const mixBuf = needMix ? await joinParts(mixParts, 'mix-final.mp3') : null;
     return { voiceBuf, mixBuf };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -1106,7 +1111,7 @@ async function processCoverChoice(chatId, p, choice, refund) {
     .sendMessage(chatId, '⏳ Qo\'shiq qayta ishlanmoqda: vokal ajratilmoqda va ovoz almashtirilmoqda. Bu bir necha daqiqa vaqt olishi mumkin...')
     .catch(() => null);
   try {
-    const { voiceBuf, mixBuf } = await convertCoverFull(p.buf, voice.id);
+    const { voiceBuf, mixBuf } = await convertCoverFull(p.buf, voice.id, choice !== 1);
     const safeVoice = String(voice.name || 'ovoz').replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 30) || 'ovoz';
     const title = `Ovoz almashtirilgan qo'shiq (${voice.name})`.slice(0, 64);
     if (wait) await bot.deleteMessage(chatId, wait.message_id).catch(() => {});

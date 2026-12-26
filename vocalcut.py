@@ -3,6 +3,10 @@
 # Ishlatilishi: python3 vocalcut.py orig.wav iso.wav out.wav
 # orig.wav — asl qo'shiq (16-bit PCM), iso.wav — ElevenLabs ajratgan vokal (16-bit PCM),
 # out.wav — musiqa (vokalsiz) natija.
+#
+# Xotira tejash uchun audio bo'laklarga (20 soniya) bo'lib olinadi; har bir bo'lak
+# chetlarida qo'shimcha zaxira (M) bilan o'qiladi, natijadan faqat o'rtasi yoziladi.
+# Shu sababli 10 daqiqalik qo'shiqda ham xotira ozgina bo'ladi.
 import sys
 import wave
 
@@ -10,9 +14,11 @@ import numpy as np
 
 N = 2048          # FFT oynasi (42.7 ms @ 32 kHz)
 H = 1024          # qadam (50% qoplanish)
-BS = 512          # bir urinishda ishlanadigan freymlar soni (xotira tejamkor)
+BS = 128          # bir urinishda ishlanadigan freymlar soni (xotira tejamkor)
 BETA = 1.0        # vokalni bosish kuchi
 GMIN = 0.05       # minimal saqlanadigan qism
+SEG = 20          # bir bo'lak uzunligi (soniya)
+MARGIN = 16384    # chetki zaxira (sample) — to'liq hisobdagi natija bilan bir xil bo'ladi
 
 
 def read_wav(path):
@@ -26,29 +32,24 @@ def read_wav(path):
     return a, sr
 
 
-def write_wav(path, data, sr):
-    x = np.clip(data, -1.0, 1.0)
-    x = (x * 32767.0).astype('<i2')
-    with wave.open(path, 'wb') as w:
-        w.setnchannels(x.shape[1])
-        w.setsampwidth(2)
-        w.setframerate(sr)
-        w.writeframes(x.tobytes())
+def read_slice(w, s, e):
+    """[s, e) oralig'ini o'qiydi (sample)."""
+    ch = w.getnchannels()
+    w.setpos(max(0, s))
+    n = max(0, e - max(0, s))
+    raw = w.readframes(n)
+    return np.frombuffer(raw, dtype='<i2').reshape(-1, ch).astype(np.float32) / 32768.0
 
 
-def main():
-    if len(sys.argv) < 4:
-        raise SystemExit('usage: vocalcut.py orig.wav iso.wav out.wav')
-    o, sr = read_wav(sys.argv[1])
-    v, _ = read_wav(sys.argv[2])
+def process(o, v):
+    """o — orig (n, och), v — vokal (n, vch). Vokalsiz orig (n, och) qaytaradi."""
     n = min(len(o), len(v))
     o = o[:n]
     v = v[:n]
     och = o.shape[1]
     vch = v.shape[1]
     if och == 0 or n < N:
-        write_wav(sys.argv[3], o, sr)
-        return
+        return o.copy()
 
     win = (0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(N) / N)).astype(np.float32)
     pad = N - H
@@ -57,6 +58,7 @@ def main():
     out = np.zeros((total, och), np.float32)
     wsum = np.zeros(total, np.float32)
     freqs = np.arange(N)
+    w2 = win * win
 
     for b0 in range(0, nf, BS):
         cnt = min(BS, nf - b0)
@@ -92,8 +94,6 @@ def main():
         pg = np.pad(g, ((0, 0), (1, 1)), mode='edge')
         g = (pg[:, 0:-2] + pg[:, 1:-1] + pg[:, 2:]) / 3.0
 
-        # Oynalar yig'indisini hisoblash (bir marta)
-        w2 = win * win
         for i in range(cnt):
             p = (b0 + i) * H
             wsum[p:p + N] += w2
@@ -109,11 +109,38 @@ def main():
 
     seg = out[pad:pad + n]
     ws = np.maximum(wsum[pad:pad + n], 1e-6)[:, None]
-    res = seg / ws
-    peak = float(np.max(np.abs(res))) if res.size else 0.0
-    if peak > 0.99:
-        res *= 0.99 / peak
-    write_wav(sys.argv[3], res, sr)
+    return seg / ws
+
+
+def main():
+    if len(sys.argv) < 4:
+        raise SystemExit('usage: vocalcut.py orig.wav iso.wav out.wav')
+    wo = wave.open(sys.argv[1], 'rb')
+    wv = wave.open(sys.argv[2], 'rb')
+    if wo.getsampwidth() != 2 or wv.getsampwidth() != 2:
+        raise ValueError('16-bit PCM wav kerak')
+    sr = wo.getframerate()
+    och = wo.getnchannels()
+    n = min(wo.getnframes(), wv.getnframes())
+
+    seg = SEG * sr
+    with wave.open(sys.argv[3], 'wb') as outw:
+        outw.setnchannels(och)
+        outw.setsampwidth(2)
+        outw.setframerate(sr)
+        for a in range(0, n, seg):
+            b = min(n, a + seg)
+            rs = max(0, a - MARGIN)
+            re = min(n, b + MARGIN)
+            o = read_slice(wo, rs, re)
+            v = read_slice(wv, rs, re)
+            res = process(o, v)
+            part = res[a - rs:a - rs + (b - a)]
+            x = np.clip(part, -1.0, 1.0)
+            x = (x * 32767.0).astype('<i2')
+            outw.writeframes(x.tobytes())
+    wo.close()
+    wv.close()
 
 
 if __name__ == '__main__':
