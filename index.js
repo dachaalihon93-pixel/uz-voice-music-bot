@@ -786,8 +786,13 @@ function coverErrorText(e) {
   if (code === 'bad_audio') return "Audio faylni o'qib bo'lmadi. Boshqa MP3 fayl yuboring.";
   if (code === 'short') return "Audio juda qisqa. Kamida 5 soniyalik qo'shiq yuboring.";
   if (code === 'long') return "Qo'shiq juda uzun. 10 daqiqagacha bo'lgan qismini yuboring.";
+  if (code === 'quota') return "⚠️ Ovoz almashtirish xizmatining limiti tugagan. Limit yangilangach yana ishlaydi.";
+  if (code === 'copyright') return "⚠️ Bu qo'shiq mualliflik huquqi bilan himoyalangan. ElevenLabs bunday qo'shiqni qabul qilmaydi. Boshqa qo'shiq sinab ko'ring.";
+  if (code === 'auth') return "Ovoz almashtirish ruxsati yo'q. ElevenLabs API kalitida voice changer ruxsati bo'lsin.";
   if (code === 'vocal') return "Qo'shiqdagi vokalni ajratib bo'lmadi. Qayta urinib ko'ring.";
   if (/juda katta/i.test(s)) return `Audio fayl juda katta. ${COVER_MAX_MB} MB dan kichik MP3 yuboring.`;
+  if (/quota_exceeded/i.test(s)) return "⚠️ Ovoz almashtirish xizmatining limiti tugagan. Limit yangilangach yana ishlaydi.";
+  if (/copyrighted_material_detected|contains copyrighted/i.test(s)) return "⚠️ Bu qo'shiq mualliflik huquqi bilan himoyalangan. ElevenLabs bunday qo'shiqni qabul qilmaydi. Boshqa qo'shiq sinab ko'ring.";
   if (st === 401 || st === 403 || /permission|unauthorized/i.test(s)) {
     return "Ovoz almashtirish ruxsati yo'q. ElevenLabs API kalitida voice changer ruxsati bo'lsin.";
   }
@@ -819,6 +824,15 @@ function pyRun(args, timeoutMs = 420000) {
   });
 }
 
+// ElevenLabs xatolarini turiga ajratadi: quota, copyright, auth.
+function elevenErrorCode(txt, status) {
+  const s = String(txt || '');
+  if (status === 402 || /quota_exceeded/i.test(s)) return 'quota';
+  if (/copyrighted_material_detected|contains copyrighted/i.test(s)) return 'copyright';
+  if (status === 401 || status === 403 || /missing_permissions|invalid_api_key|unauthorized|permission/i.test(s)) return 'auth';
+  return null;
+}
+
 // ElevenLabs Voice Changer v2: xonanda ovozini tanlangan ovozga almashtiradi.
 // singing rejimi kuylangan ohangni (nota, cho'zilish) saqlaydi.
 async function elevenVoiceChanger(buf, voiceId) {
@@ -837,6 +851,8 @@ async function elevenVoiceChanger(buf, voiceId) {
     const txt = await res.text().catch(() => '');
     const e = new Error(txt.slice(0, 300));
     e.status = res.status;
+    const code = elevenErrorCode(txt, res.status);
+    if (code) e.code = code;
     throw e;
   }
   const out = Buffer.from(await res.arrayBuffer());
@@ -899,6 +915,8 @@ async function elevenIsolateVoice(buf) {
     const txt = await res.text().catch(() => '');
     const e = new Error(txt.slice(0, 300));
     e.status = res.status;
+    const code = elevenErrorCode(txt, res.status);
+    if (code) e.code = code;
     throw e;
   }
   const out = Buffer.from(await res.arrayBuffer());
@@ -960,6 +978,8 @@ async function convertCoverFull(inputBuf, voiceId) {
           vocalsOk = true;
         } catch (e) {
           console.error(`Vokal ajratish xato (${i}, urinish ${attempt + 1}):`, e.message);
+          // Limit, ruxsat yoki mualliflik huquqi xatosi — qayta urinish foydasiz
+          if (e.code === 'quota' || e.code === 'auth' || e.code === 'copyright') throw e;
         }
       }
       if (!vocalsOk) throw Object.assign(new Error('vocal_fail'), { code: 'vocal' });
