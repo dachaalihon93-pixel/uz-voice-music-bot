@@ -594,6 +594,8 @@ class SeedVC:
                 vc_target = vc_target[:, :, mel2.size(-1):]
                 chunks.append(vc_target.cpu())
                 processed += max_source_window if not is_last else vc_target.size(2) - overlap_frame_len
+                total_frames = max(1, cond.size(1))
+                _report(0.24 + 0.62 * min(1.0, processed / total_frames), 'synth')
                 log(f'Seed-VC diffusion: {processed}/{cond.size(1)} kadr ({time.time() - t0:.0f}s)')
                 if is_last:
                     break
@@ -663,6 +665,18 @@ class SeedVC:
 
 
 SINGER = SeedVC()
+_PROGRESS = None
+
+
+def _report(frac, stage):
+    """Worker rejimida jarayon foizini xabardor qiladi."""
+    cb = _PROGRESS
+    if cb is None:
+        return
+    try:
+        cb(max(0, min(100, int(round(frac * 100)))), stage)
+    except Exception:
+        pass
 
 
 def _run_stage(stage, work, steps=25):
@@ -681,6 +695,7 @@ def cover_song(input_path, target_wav, out_base, mix=True, vocal_only_input=Fals
     work = tempfile.mkdtemp(prefix='seedvc-')
     lowmem = os.environ.get('SEEDVC_LOWMEM') == '1'
     try:
+        _report(0.02, 'separate')
         song_wav = os.path.join(work, 'song.wav')
         ffmpeg(['-i', input_path, '-vn', '-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le', song_wav])
         dur = probe_duration(song_wav)
@@ -690,9 +705,11 @@ def cover_song(input_path, target_wav, out_base, mix=True, vocal_only_input=Fals
             vocal = song_wav
             inst = None
         else:
+            _report(0.05, 'separate')
             sep = separate_vocals(song_wav, work)
             vocal = sep['vocals']
             inst = sep['no_vocals']
+        _report(0.22, 'features')
         converted = os.path.join(work, 'converted.wav')
         if lowmem:
             job = {'vocal': vocal, 'target': target_wav}
@@ -704,6 +721,7 @@ def cover_song(input_path, target_wav, out_base, mix=True, vocal_only_input=Fals
         else:
             SINGER.convert(vocal, target_wav, converted, diffusion_steps=steps)
 
+        _report(0.9, 'encode')
         voice_mp3 = os.path.join(work, 'voice.mp3')
         ffmpeg(['-i', converted, '-vn', '-af', 'loudnorm=I=-16:TP=-1.5:LRA=11',
                 '-ar', '44100', '-ac', '2', '-b:a', '192k', voice_mp3])
@@ -767,6 +785,8 @@ def worker_loop():
             emit({'id': rid, 'ok': True})
             break
         if cmd == 'convert':
+            global _PROGRESS
+            _PROGRESS = lambda pct, stage: emit({'id': rid, 'progress': pct, 'stage': stage})
             try:
                 t0 = time.time()
                 res = cover_song(
@@ -780,6 +800,8 @@ def worker_loop():
             except Exception as e:
                 log('Seed-VC xato:', repr(e))
                 emit({'id': rid, 'ok': False, 'error': 'convert', 'message': str(e)[:300]})
+            finally:
+                _PROGRESS = None
             continue
         emit({'id': rid, 'ok': False, 'error': 'unknown_cmd'})
 

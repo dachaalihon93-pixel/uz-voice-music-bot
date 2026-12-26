@@ -56,35 +56,64 @@
 
         <button class="banner" id="homeBanner" type="button">
           <div class="banner-glow"></div>
-          <div class="banner-tag">Yangi</div>
-          <div class="banner-title">🎼 Musiqa va ovozni ajratish</div>
-          <div class="banner-text">Qo'shiqdan asl vokal va musiqani ajratib oling. ElevenLabs krediti ketmaydi — butunlay bepul. Musiqa qismini kesish ham mumkin.</div>
-          <div class="banner-cta">Sinab ko'rish <span>→</span></div>
+          <div class="banner-tag">Xizmatlar</div>
+          <div class="banner-title">🧩 Barcha xizmatlar bir joyda</div>
+          <div class="banner-text">Musiqa va vokalni ajratish, ovozni almashtirish, matnni ovozga aylantirish va PDF yaratish — barchasi tartibli bitta bo'limda.</div>
+          <div class="banner-cta">Xizmatlarni ochish <span>→</span></div>
         </button>
 
-        <div class="section-title">Xizmatlar</div>
+        <div id="homeRecentWrap" class="hidden">
+          <div class="section-title">So'nggi amallar</div>
+          <div class="card list-card" id="homeRecent"></div>
+        </div>
+      </section>
+
+      <!-- SERVICES -->
+      <section class="screen" id="screen-services">
+        <div class="screen-head">
+          <div class="screen-kicker">🧩 Xizmatlar</div>
+          <h2>Barcha xizmatlar</h2>
+          <p>Kerakli xizmatni tanlang. Har bir xizmatda natija chiqquncha jarayon foizi ko'rinadi.</p>
+        </div>
+
+        <div class="section-title">🎵 Audio va ovoz</div>
         <div class="feature-grid">
           <button class="feature" type="button" data-goto="stems">
             <div class="feature-icon fi-violet">
               <svg viewBox="0 0 24 24"><path d="M4 10v4M8 6v12M12 3v18M16 7v10M20 10v4"/></svg>
             </div>
-            <div class="feature-name">Musiqa ajratish</div>
-            <div class="feature-desc">Vokal va musiqa alohida, kesish bilan</div>
+            <div class="feature-name">Vokal va musiqa ajratish</div>
+            <div class="feature-desc">Qo'shiqdan asl vokal va musiqani alohida oling</div>
+          </button>
+          <button class="feature" type="button" data-goto="cover">
+            <div class="feature-icon fi-pink">
+              <svg viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v4M8 21h8"/></svg>
+            </div>
+            <div class="feature-name">Ovozni almashtirish</div>
+            <div class="feature-desc">Qo'shiqni tanlagan ovozda qayta kuylatish</div>
           </button>
           <button class="feature" type="button" data-goto="tts">
             <div class="feature-icon fi-cyan">
               <svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
             </div>
             <div class="feature-name">Matn → Ovoz</div>
-            <div class="feature-desc">Tabiiy ovozda tez va sifatli</div>
+            <div class="feature-desc">Matnni tabiiy ovozga aylantirish</div>
           </button>
+        </div>
+
+        <div class="section-title">📄 Hujjatlar</div>
+        <div class="feature-grid">
           <button class="feature" type="button" data-goto="pdf">
-            <div class="feature-icon fi-pink">
+            <div class="feature-icon fi-amber">
               <svg viewBox="0 0 24 24"><path d="M6 2h8l5 5v15H6z"/><path d="M14 2v5h5"/><path d="M9 13h6M9 17h6"/></svg>
             </div>
             <div class="feature-name">PDF yaratish</div>
             <div class="feature-desc">Rasm yoki matndan chiroyli PDF</div>
           </button>
+        </div>
+
+        <div class="section-title">💳 Hisob</div>
+        <div class="feature-grid">
           <button class="feature" type="button" data-goto="account">
             <div class="feature-icon fi-amber">
               <svg viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="14" rx="3"/><path d="M3 10h18"/><circle cx="17" cy="15" r="1.2"/></svg>
@@ -93,19 +122,15 @@
             <div class="feature-desc">Balans, pul tushirish, paketlar</div>
           </button>
         </div>
-
-        <div id="homeRecentWrap" class="hidden">
-          <div class="section-title">So'nggi amallar</div>
-          <div class="card list-card" id="homeRecent"></div>
-        </div>
       </section>
 
       <!-- STEMS -->
       <section class="screen" id="screen-stems">
         <div class="screen-head">
-          <div class="screen-kicker">🎼 Yangi funksiya</div>
-          <h2>Musiqa va ovozni ajratish</h2>
-          <p>Qo'shiq yuklang, kerakli qismini tanlang va asl vokalni musiqadan ajratib oling. <b>ElevenLabs krediti ishlatilmaydi va bu butunlay bepul.</b></p>
+          <button class="back-btn" type="button" data-goto="services">← Xizmatlar</button>
+          <div class="screen-kicker">🎼 Musiqa va ovoz</div>
+          <h2>Vokal va musiqa ajratish</h2>
+          <p>Qo'shiq yuklang, kerakli qismini tanlang va asl vokalni musiqadan ajratib oling. Sifatli ajratish, mono va stereo fayllar bilan ishlaydi.</p>
         </div>
 
         <div class="card drop-card" id="stemDrop">
@@ -113,7 +138,7 @@
             <svg viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
           </div>
           <div class="drop-title">Audio fayl yuklang</div>
-          <div class="drop-sub">MP3, M4A, WAV yoki OGG · 30 MB gacha · stereo qo'shiq</div>
+          <div class="drop-sub">MP3, M4A, WAV yoki OGG · 30 MB gacha · 10 daqiqagacha</div>
           <div class="drop-btn-row">
             <button class="btn btn-primary btn-sm" id="stemPickBtn" type="button">Fayl tanlash</button>
           </div>
@@ -165,23 +190,20 @@
             <button class="btn btn-primary btn-block" id="stemGoBtn" type="button">
               <span>✨ Ajratishni boshlash</span>
             </button>
-            <div class="hint">Bepul · ElevenLabs krediti ketmaydi · 10 daqiqagacha</div>
+            <div class="hint">Bepul · 10 daqiqagacha · natija MP3</div>
           </div>
         </div>
 
         <div id="stemProgress" class="card progress-card hidden">
           <div class="progress-head">
             <div class="spinner"></div>
-            <div>
+            <div class="progress-main">
               <div class="progress-title">Qo'shiq ajratilmoqda...</div>
               <div class="progress-sub" id="stemStageText">Yuklanmoqda...</div>
             </div>
+            <div class="pct" id="stemPct">0%</div>
           </div>
-          <div class="steps" id="stemSteps">
-            <div class="step" data-step="cut"><span class="dot"></span> Kesish</div>
-            <div class="step" data-step="split"><span class="dot"></span> Vokal va musiqa ajratish</div>
-            <div class="step" data-step="encode"><span class="dot"></span> MP3 tayyorlash</div>
-          </div>
+          <div class="pbar"><div class="pbar-fill" id="stemBar"></div></div>
         </div>
 
         <div id="stemResult" class="hidden">
@@ -189,6 +211,7 @@
             <div class="result-ok">✅ Tayyor!</div>
             <div class="result-sub" id="stemResultSub"></div>
           </div>
+          <div class="muted small" id="stemNote" style="margin:0 4px 10px"></div>
           <div id="stemResultCards"></div>
           <button class="btn btn-ghost btn-block" id="stemAgainBtn" type="button">🔄 Yana bir qo'shiq</button>
         </div>
@@ -196,9 +219,92 @@
         <div id="stemError" class="card error-card hidden"></div>
       </section>
 
+      <!-- COVER -->
+      <section class="screen" id="screen-cover">
+        <div class="screen-head">
+          <button class="back-btn" type="button" data-goto="services">← Xizmatlar</button>
+          <div class="screen-kicker">🎙 Ovozni almashtirish</div>
+          <h2>Qo'shiqni boshqa ovozda kuylatish</h2>
+          <p>Qo'shiq yuklang, ovozni tanlang — xonanda ovozi tanlagan ovozga almashtiriladi. Ohang va notalar saqlanadi.</p>
+        </div>
+
+        <div class="card cover-info">
+          <div>
+            <div class="muted small">Sizning imkoniyatingiz</div>
+            <div class="small" id="coverInfo" style="margin-top:3px;color:#e9d5ff;font-weight:600">—</div>
+          </div>
+          <button class="btn btn-soft btn-sm" id="coverBuyBtn" type="button">Sotib olish</button>
+        </div>
+
+        <div class="card drop-card" id="coverDrop">
+          <div class="drop-icon">
+            <svg viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+          </div>
+          <div class="drop-title">Qo'shiq faylini yuklang</div>
+          <div class="drop-sub">MP3, M4A, WAV yoki OGG · 20 MB gacha · 10 daqiqagacha</div>
+          <div class="drop-btn-row">
+            <button class="btn btn-primary btn-sm" id="coverPickBtn" type="button">Fayl tanlash</button>
+          </div>
+          <input type="file" id="coverFile" accept="audio/*,.mp3,.m4a,.wav,.ogg,.flac" hidden>
+        </div>
+
+        <div id="coverEditor" class="hidden">
+          <div class="card">
+            <div class="file-row">
+              <div class="file-badge">🎤</div>
+              <div class="file-meta">
+                <div class="file-name" id="coverFileName">qoshiq.mp3</div>
+                <div class="file-desc" id="coverFileDesc">—</div>
+              </div>
+              <button class="icon-btn" id="coverChangeBtn" type="button" title="Boshqa fayl">✕</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="label-row">Qaysi ovozda kuylasin?</div>
+            <div class="voice-grid" id="coverVoices"></div>
+
+            <div class="label-row mt">Natija turi</div>
+            <div class="seg" id="coverMode">
+              <button class="seg-btn" type="button" data-cmode="voice">🎤 Faqat ovoz</button>
+              <button class="seg-btn active" type="button" data-cmode="both">🎼 Ikkisi ham</button>
+              <button class="seg-btn" type="button" data-cmode="mix">🎶 Musiqa bilan</button>
+            </div>
+            <button class="btn btn-primary btn-block" id="coverGoBtn" type="button">
+              <span>✨ Ovozni almashtirish</span>
+            </button>
+            <div class="hint">MP3 yoki audio · 20 MB gacha · 10 daqiqagacha</div>
+          </div>
+        </div>
+
+        <div id="coverProgress" class="card progress-card hidden">
+          <div class="progress-head">
+            <div class="spinner"></div>
+            <div class="progress-main">
+              <div class="progress-title">Qo'shiq qayta ishlanmoqda...</div>
+              <div class="progress-sub" id="coverStageText">Yuklanmoqda...</div>
+            </div>
+            <div class="pct" id="coverPct">0%</div>
+          </div>
+          <div class="pbar"><div class="pbar-fill" id="coverBar"></div></div>
+        </div>
+
+        <div id="coverResult" class="hidden">
+          <div class="result-head">
+            <div class="result-ok">✅ Tayyor!</div>
+            <div class="result-sub" id="coverResultSub"></div>
+          </div>
+          <div id="coverResultCards"></div>
+          <button class="btn btn-ghost btn-block" id="coverAgainBtn" type="button">🔄 Yana bir qo'shiq</button>
+        </div>
+
+        <div id="coverError" class="card error-card hidden"></div>
+      </section>
+
       <!-- TTS -->
       <section class="screen" id="screen-tts">
         <div class="screen-head">
+          <button class="back-btn" type="button" data-goto="services">← Xizmatlar</button>
           <div class="screen-kicker">🎤 Matndan ovozga</div>
           <h2>Matnni jonli ovozga aylantiring</h2>
           <p>Matn yozing, ovozni va uslubni tanlang. Har bir matnga <b id="ttsFreeText">700</b> belgi bepul.</p>
@@ -234,11 +340,13 @@
         <div id="ttsBusy" class="card progress-card hidden">
           <div class="progress-head">
             <div class="spinner"></div>
-            <div>
+            <div class="progress-main">
               <div class="progress-title">Ovoz tayyorlanmoqda...</div>
-              <div class="progress-sub">Bir necha soniya kuting</div>
+              <div class="progress-sub" id="ttsStageText">Yuborilmoqda...</div>
             </div>
+            <div class="pct" id="ttsPct">0%</div>
           </div>
+          <div class="pbar"><div class="pbar-fill" id="ttsBar"></div></div>
         </div>
 
         <div id="ttsResult" class="card result-card hidden">
@@ -253,6 +361,7 @@
       <!-- PDF -->
       <section class="screen" id="screen-pdf">
         <div class="screen-head">
+          <button class="back-btn" type="button" data-goto="services">← Xizmatlar</button>
           <div class="screen-kicker">📄 PDF yaratish</div>
           <h2>Rasm yoki matndan PDF</h2>
           <p>Rasmlarni bitta PDF ga birlashtiring yoki matningizni chiroyli hujjat ko'rinishida saqlang.</p>
@@ -303,11 +412,13 @@
         <div id="pdfBusy" class="card progress-card hidden">
           <div class="progress-head">
             <div class="spinner"></div>
-            <div>
+            <div class="progress-main">
               <div class="progress-title">PDF tayyorlanmoqda...</div>
-              <div class="progress-sub">Bir necha soniya kuting</div>
+              <div class="progress-sub" id="pdfStageText">Yuklanmoqda...</div>
             </div>
+            <div class="pct" id="pdfPct">0%</div>
           </div>
+          <div class="pbar"><div class="pbar-fill" id="pdfBar"></div></div>
         </div>
 
         <div id="pdfResult" class="card result-card hidden">
@@ -353,6 +464,8 @@
           </div>
         </div>
 
+        <button class="btn btn-soft btn-block hidden" id="accAdminBtn" type="button">🛠 Admin panel</button>
+
         <div class="section-title">Xizmatlar uchun sotib olish</div>
         <div class="card">
           <div class="buy-row">
@@ -364,7 +477,7 @@
           <div id="accPacks" class="pack-list"></div>
           <div class="buy-row" style="margin-top:14px">
             <div>
-              <div class="buy-title">🎵 Ovoz almashtirish</div>
+              <div class="buy-title">🎵 Ovozni almashtirish</div>
               <div class="muted small" id="accCoverInfo">—</div>
             </div>
             <button class="btn btn-soft btn-sm" id="accCoverBuy" type="button">Sotib olish</button>
@@ -380,15 +493,16 @@
         <div class="card list-card" id="accTx"></div>
       </section>
 
-      <!-- ADMIN -->
+      <!-- ADMIN (alohida panel) -->
       <section class="screen" id="screen-admin">
         <div class="screen-head">
+          <button class="back-btn" type="button" data-goto="account">← Hisobga qaytish</button>
           <div class="screen-kicker">🛠 Boshqaruv</div>
           <h2>Admin panel</h2>
           <p id="adminSub">Boshqaruv bo'limi.</p>
         </div>
 
-        <div class="feature-grid" id="adminMenu"></div>
+        <div id="adminMenu"></div>
       </section>
     </main>
 
@@ -397,25 +511,13 @@
         <svg viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/></svg>
         <span>Asosiy</span>
       </button>
-      <button class="tab" type="button" data-tab="stems">
-        <svg viewBox="0 0 24 24"><path d="M4 10v4M8 6v12M12 3v18M16 7v10M20 10v4"/></svg>
-        <span>Ajratish</span>
-      </button>
-      <button class="tab" type="button" data-tab="tts">
-        <svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
-        <span>Ovoz</span>
-      </button>
-      <button class="tab" type="button" data-tab="pdf">
-        <svg viewBox="0 0 24 24"><path d="M6 2h8l5 5v15H6z"/><path d="M14 2v5h5"/><path d="M9 13h6M9 17h6"/></svg>
-        <span>PDF</span>
+      <button class="tab" type="button" data-tab="services">
+        <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></svg>
+        <span>Xizmatlar</span>
       </button>
       <button class="tab" type="button" data-tab="account">
         <svg viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="14" rx="3"/><path d="M3 10h18"/><circle cx="17" cy="15" r="1.2"/></svg>
         <span>Hisob</span>
-      </button>
-      <button class="tab hidden" type="button" data-tab="admin" id="tabAdmin">
-        <svg viewBox="0 0 24 24"><path d="M12 3l7 3v6c0 4.2-2.9 7.6-7 9-4.1-1.4-7-4.8-7-9V6z"/><path d="M9 12l2 2 4-4"/></svg>
-        <span>Admin</span>
       </button>
     </nav>
   </div>

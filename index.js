@@ -214,6 +214,14 @@ let seedvcProc = null;
 let seedvcReqSeq = 0;
 const seedvcWaiters = new Map();
 
+const SEEDVC_STAGE_TEXT = {
+  separate: 'Vokal ajratilmoqda...',
+  features: 'Ovoz tahlil qilinmoqda...',
+  synth: 'Yangi ovoz yaratilmoqda...',
+  vocode: 'Ovoz tayyorlanmoqda...',
+  encode: 'MP3 tayyorlanmoqda...',
+};
+
 function seedvcStart() {
   if (seedvcProc && !seedvcProc.killed && seedvcProc.exitCode === null) return seedvcProc;
   const env = { ...process.env };
@@ -235,6 +243,10 @@ function seedvcStart() {
       try { msg = JSON.parse(line); } catch { console.error('Seed-VC javob xato:', line.slice(0, 200)); continue; }
       const w = seedvcWaiters.get(msg.id);
       if (!w) continue;
+      if (msg.progress !== undefined && msg.ok === undefined) {
+        if (w.onProgress) { try { w.onProgress(msg.progress, msg.stage); } catch { /* muhim emas */ } }
+        continue;
+      }
       seedvcWaiters.delete(msg.id);
       clearTimeout(w.timer);
       if (msg.ok) w.resolve(msg);
@@ -259,14 +271,14 @@ function seedvcStart() {
   return proc;
 }
 
-function seedvcRequest(req, timeoutMs = SEEDVC_TIMEOUT_MS) {
+function seedvcRequest(req, timeoutMs = SEEDVC_TIMEOUT_MS, onProgress = null) {
   return new Promise((resolve, reject) => {
     let proc;
     try { proc = seedvcStart(); } catch (e) { reject(Object.assign(e, { code: 'seedvc' })); return; }
     const id = ++seedvcReqSeq;
     const timer = setTimeout(() => { seedvcWaiters.delete(id); reject(Object.assign(new Error('Seed-VC vaqt tugadi'), { code: 'seedvc' })); }, timeoutMs);
     timer.unref?.();
-    seedvcWaiters.set(id, { resolve, reject, timer });
+    seedvcWaiters.set(id, { resolve, reject, timer, onProgress });
     try {
       proc.stdin.write(JSON.stringify({ ...req, id }) + '\n');
     } catch (e) {
@@ -285,7 +297,7 @@ function seedvcStop() {
 }
 
 // Seed-VC orqali qo'shiqni cover qilish: foydalanuvchining saqlangan ovoz namunasi bilan
-async function convertCoverSeedVC(inputBuf, uid, voice, choice) {
+async function convertCoverSeedVC(inputBuf, uid, voice, choice, onProgress = null) {
   const sample = await voiceSampleGet(uid, voice);
   if (!sample) throw Object.assign(new Error('voice_sample_missing'), { code: 'nosample' });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'svc-'));
@@ -294,6 +306,11 @@ async function convertCoverSeedVC(inputBuf, uid, voice, choice) {
     fs.writeFileSync(inFile, inputBuf);
     const outBase = path.join(dir, 'natija');
     const mix = choice !== 1;
+    const prog = (pct, stage) => {
+      if (!onProgress) return;
+      try { onProgress(0.05 + Math.min(1, Math.max(0, Number(pct) / 100)) * 0.82, SEEDVC_STAGE_TEXT[stage] || 'Ovoz almashtirilmoqda...'); } catch { /* muhim emas */ }
+    };
+    if (onProgress) { try { onProgress(0.04, 'Ovoz tayyorlanmoqda...'); } catch { /* muhim emas */ } }
     const res = await seedvcRequest({
       cmd: 'convert',
       input: inFile,
@@ -302,7 +319,7 @@ async function convertCoverSeedVC(inputBuf, uid, voice, choice) {
       mix,
       vocal_only: false,
       steps: SEEDVC_STEPS,
-    });
+    }, undefined, prog);
     const voiceBuf = fs.existsSync(res.voice) ? fs.readFileSync(res.voice) : null;
     const mixBuf = res.mix && fs.existsSync(res.mix) ? fs.readFileSync(res.mix) : null;
     if (!voiceBuf && !mixBuf) throw Object.assign(new Error('empty'), { code: 'vocal' });
@@ -312,11 +329,11 @@ async function convertCoverSeedVC(inputBuf, uid, voice, choice) {
   }
 }
 
-async function coverConvert(uid, buf, voice, choice) {
+async function coverConvert(uid, buf, voice, choice, onProgress = null) {
   const useSeed = SEEDVC_ENABLED && voice && voice.sample;
   if (useSeed) {
     try {
-      return await convertCoverSeedVC(buf, uid, voice, choice);
+      return await convertCoverSeedVC(buf, uid, voice, choice, onProgress);
     } catch (e) {
       // Namuna topilmadi yoki Seed-VC ishlamadi: eski ElevenLabs mavjud bo'lsa, o'shanga o'tamiz
       console.error('Seed-VC cover xato:', e.message);
@@ -329,7 +346,7 @@ async function coverConvert(uid, buf, voice, choice) {
     }
   }
   if (!ELEVEN_KEY) throw Object.assign(new Error('eleven_missing'), { code: 'nosample' });
-  return await convertCoverFull(buf, voice.id, choice !== 1);
+  return await convertCoverFull(buf, voice.id, choice !== 1, onProgress);
 }
 
 // Hisob raqami va pul tushirish
@@ -1152,8 +1169,12 @@ async function probeDurSafe(file) {
 // Qo'shiqni ikkita faylga aylantiradi:
 //  voiceBuf — faqat yangi ovoz (musiqa olib tashlangan)
 //  mixBuf  — yangi ovoz + asl musiqa (ohang saqlanadi)
-async function convertCoverFull(inputBuf, voiceId, needMix = true) {
+async function convertCoverFull(inputBuf, voiceId, needMix = true, onProgress = null) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cover-'));
+  const prog = (f, s) => {
+    if (!onProgress) return;
+    try { onProgress(Math.max(0, Math.min(1, f)), s); } catch { /* muhim emas */ }
+  };
   try {
     const src = path.join(dir, 'input');
     fs.writeFileSync(src, inputBuf);
@@ -1168,6 +1189,7 @@ async function convertCoverFull(inputBuf, voiceId, needMix = true) {
     const mixParts = [];
     // Bo'laklar teng bo'linadi: oxirgi bo'lak juda qisqa bo'lib qolmaydi
     const partLen = dur / total;
+    prog(0.02, 'Audio tayyorlanmoqda...');
     for (let i = 0; i < total; i++) {
       const partIn = path.join(dir, `in${i}.mp3`);
       if (total === 1) {
@@ -1200,16 +1222,20 @@ async function convertCoverFull(inputBuf, voiceId, needMix = true) {
         }
       }
       if (!vocalsOk) throw Object.assign(new Error('vocal_fail'), { code: 'vocal' });
+      prog(((i + 0.2) / total) * 0.95, 'Vokal ajratilmoqda...');
       // 2) Yangi ovozni faqat vokalga qo'llaymiz
       console.log(`Cover: vokal ajratildi (${i + 1}/${total})`);
       const newVoiceRaw = path.join(dir, `newv${i}.mp3`);
+      prog(((i + 0.35) / total) * 0.95, 'Xonanda ovozi almashtirilmoqda...');
       fs.writeFileSync(newVoiceRaw, await elevenVoiceChanger(fs.readFileSync(vocal), voiceId));
       console.log(`Cover: ovoz almashtirildi (${i + 1}/${total})`);
+      prog(((i + 0.55) / total) * 0.95, 'Yangi ovoz tayyorlanmoqda...');
       const voicePart = path.join(dir, `voice${i}.mp3`);
       await ffRun(['-y', '-hide_banner', '-loglevel', 'error', '-i', newVoiceRaw, '-vn', '-map_metadata', '-1', '-ar', '44100', '-ac', '1', '-b:a', '128k', voicePart]);
       voiceParts.push(voicePart);
       // Faqat ovoz kerak bo'lsa, musiqa tayyorlash (og'ir va sekin) o'tkazib yuboriladi
-      if (!needMix) continue;
+      if (!needMix) { prog(((i + 1) / total) * 0.95, 'Tayyorlanmoqda...'); continue; }
+      prog(((i + 0.6) / total) * 0.95, 'Musiqa ajratilmoqda...');
       // 3) Musiqa bilan variant: asl qo'shiqdan vokalni spektral niqoblash bilan olib tashlab,
       //    yangi ovoz bilan qo'shamiz. (Fazada ayirish ishonchli emas — asl ovoz qolib ketadi.)
       const mixPart = path.join(dir, `mix${i}.mp3`);
@@ -1248,7 +1274,9 @@ async function convertCoverFull(inputBuf, voiceId, needMix = true) {
       }
       mixParts.push(mixPart);
       console.log(`Cover: musiqa bilan variant tayyor (${i + 1}/${total})`);
+      prog(((i + 0.9) / total) * 0.95, 'Musiqa bilan birlashtirilmoqda...');
     }
+    prog(0.97, 'MP3 tayyorlanmoqda...');
     const joinParts = async (files, outName) => {
       if (files.length === 1) return fs.readFileSync(files[0]);
       const listFile = path.join(dir, `list-${outName}.txt`);
@@ -8683,7 +8711,51 @@ const WEB_STEMS_MAX_SEC = 600;
 const webFiles = new Map(); // token -> { buf, mime, name, exp }
 const webJobs = new Map(); // jobId -> { id, uid, status, stage, error, files, created }
 const webTtsBusy = new Set();
+const webCoverBusy = new Set();
 let webStemsChain = Promise.resolve();
+let webCoverChain = Promise.resolve();
+
+// Umumiy ish (job) tizimi: barcha uzoq xizmatlar jarayon foizi bilan qaytadi.
+function webNewJob(uid, kind) {
+  const id = randomBytes(12).toString('hex');
+  const job = { id, uid, kind, status: 'queued', stage: 'queued', progress: 0, error: null, errorCode: null, files: null, result: null, duration: null, created: Date.now() };
+  webJobs.set(id, job);
+  return job;
+}
+function webJobUpdate(job, pct, stage) {
+  if (typeof pct === 'number' && Number.isFinite(pct)) {
+    const p = Math.max(0, Math.min(99, Math.round(pct)));
+    if (p >= job.progress) job.progress = p;
+  }
+  if (stage) job.stage = stage;
+}
+function webJobDone(job, result) {
+  job.status = 'done';
+  job.stage = 'done';
+  job.progress = 100;
+  job.result = result || null;
+}
+function webJobFail(job, code, message) {
+  job.status = 'error';
+  job.stage = 'error';
+  job.error = message || 'Xatolik yuz berdi.';
+  job.errorCode = code || 'error';
+}
+function webJobPayload(job) {
+  return {
+    ok: true,
+    id: job.id,
+    kind: job.kind,
+    status: job.status,
+    stage: job.stage,
+    progress: job.progress,
+    error: job.error || null,
+    errorCode: job.errorCode || null,
+    files: job.files || null,
+    result: job.result || null,
+    duration: job.duration || null,
+  };
+}
 
 function webCleanup() {
   const now = Date.now();
@@ -8969,9 +9041,11 @@ function webAccountPayload(uid, tgUser) {
     cover: {
       price: coverPrice,
       trialsLeft: coverTrialLeft(uid),
+      trialsTotal: COVER_FREE_TRIALS,
       credits: coverCredits.get(uid) || 0,
       free: coverIsFree(uid),
       maxMb: COVER_MAX_MB,
+      maxSec: COVER_MAX_SEC,
     },
     deposit: {
       amounts: DEPOSIT_AMOUNTS,
@@ -9005,11 +9079,274 @@ function probeChannels(file) {
 
 function webStemsErrorText(e) {
   const code = e && e.code;
-  if (code === 'mono') return "Bu qo'shiq bitta kanalli (mono). Ajratish uchun stereo qo'shiq yuklang.";
   if (code === 'bad_audio') return "Audio faylni o'qib bo'lmadi. MP3 yoki M4A fayl yuklang.";
   if (code === 'short') return "Tanlangan qism juda qisqa. Kamida 3 soniya bo'lsin.";
   if (code === 'big') return 'Fayl juda katta. 30 MB dan kichik audio yuklang.';
   return "Ajratib bo'lmadi. Qayta urinib ko'ring.";
+}
+
+// Python skriptini ishga tushirib, "PROGRESS n" qatorlaridan foizni o'qiydi
+function pyRunProgress(args, onPct, timeoutMs = 600000) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn('python3', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let err = '';
+    let done = false;
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      try { proc.kill('SIGKILL'); } catch { /* muhim emas */ }
+      reject(new Error('python timeout'));
+    }, timeoutMs);
+    proc.stdout.on('data', (d) => {
+      for (const line of d.toString().split('\n')) {
+        const m = /^PROGRESS\s+(\d+)/.exec(line.trim());
+        if (m && onPct) { try { onPct(Math.max(0, Math.min(100, Number(m[1])))); } catch { /* muhim emas */ } }
+      }
+    });
+    proc.stderr.on('data', (d) => { err = (err + d.toString()).slice(-2000); });
+    proc.on('error', (e) => { if (done) return; done = true; clearTimeout(timer); reject(e); });
+    proc.on('close', (code) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (code === 0) resolve();
+      else reject(new Error('python: ' + (err.trim().slice(-300) || 'exit ' + code)));
+    });
+  });
+}
+
+// Bir nechta mp3 bo'lakni bitta mp3 ga birlashtiradi
+async function webConcatMp3(dir, parts, outName) {
+  const out = path.join(dir, outName);
+  if (parts.length === 1) {
+    fs.copyFileSync(parts[0], out);
+    return out;
+  }
+  const listFile = path.join(dir, outName + '.txt');
+  fs.writeFileSync(listFile, parts.map((f) => `file '${f.replace(/'/g, "'\\''")}'`).join('\n') + '\n');
+  await ffRun(['-y', '-hide_banner', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', listFile, '-vn', '-c:a', 'copy', out], 300000);
+  return out;
+}
+
+function webStoreAudioFile(buf, mime, fname) {
+  return { url: '/api/app/file/' + webStoreFile(buf, mime, fname), name: fname, size: buf.length };
+}
+
+// Yuqori sifatli ajratish: ElevenLabs audio-isolation + spektral instrumental (bo'laklab)
+async function webStemsAI(job, dir, wavO, len, mode, base, files) {
+  if (!ELEVEN_KEY) throw Object.assign(new Error('no_key'), { code: 'auth' });
+  const total = Math.max(1, Math.ceil(len / ELEVEN_STS_CHUNK_SEC));
+  const partLen = len / total;
+  const vocalParts = [];
+  const instParts = [];
+  for (let i = 0; i < total; i++) {
+    const start = i * partLen;
+    const plen = i === total - 1 ? len - start : partLen;
+    const partMp3 = path.join(dir, `part${i}.mp3`);
+    await ffRun(['-y', '-hide_banner', '-loglevel', 'error', '-ss', start.toFixed(3), '-t', plen.toFixed(3), '-i', wavO, '-vn', '-ar', '44100', '-ac', '2', '-b:a', '192k', partMp3], 300000);
+    webJobUpdate(job, 12 + (i / total) * 52, 'split');
+    const vocal = path.join(dir, `vocal${i}.mp3`);
+    let ok = false;
+    let lastErr = null;
+    for (let attempt = 0; attempt < 2 && !ok; attempt++) {
+      try {
+        const isoRaw = path.join(dir, `iso${i}.mp3`);
+        fs.writeFileSync(isoRaw, await elevenIsolateVoice(fs.readFileSync(partMp3)));
+        await ffRun(['-y', '-hide_banner', '-loglevel', 'error', '-i', isoRaw, '-vn', '-ar', '44100', '-ac', '2', '-b:a', '192k', vocal], 300000);
+        const d1 = await probeDurSafe(partMp3);
+        const d2 = await probeDurSafe(vocal);
+        if (!d2 || (d1 && Math.abs(d1 - d2) > 2.0)) throw new Error('vocal_align');
+        ok = true;
+      } catch (e) {
+        lastErr = e;
+        console.error(`Stems AI vokal xato (${i}, urinish ${attempt + 1}):`, e.message);
+        if (e.code === 'quota' || e.code === 'auth' || e.code === 'copyright') throw e;
+      }
+    }
+    if (!ok) throw lastErr || new Error('vocal_fail');
+    vocalParts.push(vocal);
+    webJobUpdate(job, 12 + ((i + 0.5) / total) * 52, 'split');
+    if (mode === 'both' || mode === 'music') {
+      const instFile = path.join(dir, `inst${i}.mp3`);
+      let instOk = false;
+      try {
+        const wavPart = path.join(dir, `p${i}.wav`);
+        const wavV = path.join(dir, `v${i}.wav`);
+        const wavI = path.join(dir, `i${i}.wav`);
+        await ffRun(['-y', '-hide_banner', '-loglevel', 'error', '-i', partMp3, '-vn', '-ar', '32000', '-ac', '2', '-c:a', 'pcm_s16le', wavPart]);
+        await ffRun(['-y', '-hide_banner', '-loglevel', 'error', '-i', vocal, '-vn', '-ar', '32000', '-ac', '2', '-c:a', 'pcm_s16le', wavV]);
+        await pyRun([path.join(__dirname, 'vocalcut.py'), wavPart, wavV, wavI]);
+        await ffRun(['-y', '-hide_banner', '-loglevel', 'error', '-i', wavI, '-vn', '-ar', '44100', '-ac', '2', '-b:a', '192k', instFile]);
+        instOk = true;
+      } catch (e) {
+        console.error(`Stems instrumental xato (${i}):`, e.message);
+      }
+      if (!instOk) {
+        await ffRun([
+          '-y', '-hide_banner', '-loglevel', 'error',
+          '-i', partMp3, '-i', vocal,
+          '-filter_complex', '[1:a]volume=-1[inv];[0:a][inv]amix=inputs=2:normalize=0:duration=first[out]',
+          '-map', '[out]', '-vn', '-ar', '44100', '-ac', '2', '-b:a', '192k', instFile,
+        ], 300000);
+      }
+      instParts.push(instFile);
+    }
+    webJobUpdate(job, 12 + ((i + 1) / total) * 52, 'split');
+  }
+  webJobUpdate(job, 68, 'encode');
+  if (mode === 'both' || mode === 'vocals') {
+    const allV = await webConcatMp3(dir, vocalParts, 'vocal-all.mp3');
+    files.vocals = webStoreAudioFile(fs.readFileSync(allV), 'audio/mpeg', `vokal-${base}.mp3`);
+  }
+  if (mode === 'both' || mode === 'music') {
+    const allI = await webConcatMp3(dir, instParts, 'inst-all.mp3');
+    files.music = webStoreAudioFile(fs.readFileSync(allI), 'audio/mpeg', `musiqa-${base}.mp3`);
+  }
+  webJobUpdate(job, 80, 'encode');
+}
+
+// Bepul (lokal) ajratish: markaziy kanal usuli
+async function webStemsLocal(job, dir, wavO, mode, base, files) {
+  webJobUpdate(job, 22, 'split');
+  const wavV = path.join(dir, 'voc.wav');
+  const wavM = path.join(dir, 'mus.wav');
+  await pyRunProgress([path.join(__dirname, 'stemsplit.py'), wavO, wavV, wavM], (p) => webJobUpdate(job, 22 + p * 0.56, 'split'), 600000);
+  webJobUpdate(job, 80, 'encode');
+  const parts = [['vocals', wavV, 'vokal'], ['music', wavM, 'musiqa']];
+  const active = parts.filter(([key]) => mode === 'both' || mode === key);
+  let n = 0;
+  for (const [key, wav, label] of active) {
+    const mp3 = path.join(dir, key + '.mp3');
+    await ffRun(['-y', '-hide_banner', '-loglevel', 'error', '-i', wav, '-vn', '-ar', '44100', '-b:a', '192k', mp3], 300000);
+    files[key] = webStoreAudioFile(fs.readFileSync(mp3), 'audio/mpeg', `${label}-${base}.mp3`);
+    n++;
+    webJobUpdate(job, 82 + (n / Math.max(1, active.length)) * 14, 'encode');
+  }
+}
+
+// Mini App cover: foydalanuvchi ovozini aniqlash
+function webResolveCoverVoice(uid, rawVoice) {
+  const id = String(rawVoice || '');
+  if (id.startsWith('builtin:')) {
+    const g = GENDERS.find((x) => x.id === id.slice('builtin:'.length));
+    if (g) return { id: g.voiceId, name: builtinVoiceLabel(g), builtin: true, gender: g.id };
+  } else if (id) {
+    const v = userVoices(uid).find((x) => x.id === id);
+    if (v) return { id: v.id, name: v.name, sample: v.sample || null };
+  }
+  const s = getSettings(uid);
+  const g = GENDERS.find((x) => x.id === s.gender) || GENDERS[1];
+  return { id: g.voiceId, name: builtinVoiceLabel(g), builtin: true, gender: g.id };
+}
+
+async function webRunCoverJob(job, uid, buf, voice, mode, refund) {
+  try {
+    job.status = 'processing';
+    webJobUpdate(job, 3, 'probe');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webcover-'));
+    try {
+      const src = path.join(dir, 'input');
+      fs.writeFileSync(src, buf);
+      const dur = await probeDurSafe(src);
+      if (!dur) throw Object.assign(new Error('bad_audio'), { code: 'bad_audio' });
+      if (dur < 3) throw Object.assign(new Error('short'), { code: 'short' });
+      if (dur > COVER_MAX_SEC) throw Object.assign(new Error('long'), { code: 'long' });
+      const choice = mode === 'voice' ? 1 : mode === 'mix' ? 2 : 3;
+      const onProgress = (frac, stage) => webJobUpdate(job, 5 + Math.max(0, Math.min(1, frac)) * 90, stage || 'Ovoz almashtirilmoqda...');
+      const { voiceBuf, mixBuf } = await coverConvert(uid, buf, voice, choice, onProgress);
+      webJobUpdate(job, 96, 'encode');
+      const safe = String(voice.name || 'ovoz').replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 30) || 'ovoz';
+      const files = {};
+      if (choice === 1 || choice === 3) {
+        if (!voiceBuf) throw Object.assign(new Error('voice_missing'), { code: 'vocal' });
+        files.voice = webStoreAudioFile(voiceBuf, 'audio/mpeg', `ovoz-${safe}.mp3`);
+      }
+      if (choice === 2 || choice === 3) {
+        if (!mixBuf) throw Object.assign(new Error('mix_missing'), { code: 'vocal' });
+        files.mix = webStoreAudioFile(mixBuf, 'audio/mpeg', `musiqa-bilan-${safe}.mp3`);
+      }
+      job.files = files;
+      job.duration = Math.round(dur * 10) / 10;
+      addUsage(uid, 'voice_cover', voice.name);
+      scheduleSave();
+      webJobDone(job, {
+        voiceName: voice.name,
+        duration: job.duration,
+        trialsLeft: coverTrialLeft(uid),
+        credits: coverCredits.get(uid) || 0,
+        free: coverIsFree(uid),
+        mode,
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  } catch (e) {
+    console.error('Mini App cover xato:', e.message);
+    if (refund && refund.type === 'credit') {
+      coverCredits.set(uid, (coverCredits.get(uid) || 0) + 1);
+      scheduleSave();
+    } else if (refund && refund.type === 'trial') {
+      const used = coverTrials.get(uid) || 0;
+      if (used > 1) coverTrials.set(uid, used - 1);
+      else coverTrials.delete(uid);
+      scheduleSave();
+    }
+    const extra = refund ? (refund.type === 'trial' ? ' Bepul sinovingiz saqlanib qoldi.' : " To'lovingiz saqlanib qoldi.") : '';
+    webJobFail(job, (e && e.code) || 'cover', coverErrorText(e) + extra);
+  } finally {
+    webCoverBusy.delete(uid);
+  }
+}
+
+async function webRunTtsJob(job, uid, p) {
+  try {
+    job.status = 'processing';
+    webJobUpdate(job, 8, 'generate');
+    const audio = await textToSpeech(p.text, uid, p.voiceOverride, { speed: p.speed, character: p.character });
+    webJobUpdate(job, 62, 'convert');
+    // Telegram WebView'da ogg ba'zi qurilmalarda ijrolanmaydi: barcha qurilmada ishlashi uchun MP3 ga aylantiramiz
+    let outBuf = audio;
+    let isOgg = audio.length > 4 && audio.slice(0, 4).toString('latin1') === 'OggS';
+    if (isOgg) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'web-tts-'));
+      try {
+        const src = path.join(dir, 'in.ogg');
+        const dst = path.join(dir, 'out.mp3');
+        fs.writeFileSync(src, audio);
+        await ffRun(['-y', '-hide_banner', '-loglevel', 'error', '-i', src, '-vn', '-ar', '44100', '-b:a', '128k', dst], 120000);
+        const mp3 = fs.readFileSync(dst);
+        if (mp3.length > 512) {
+          outBuf = mp3;
+          isOgg = false;
+        }
+      } catch (e) {
+        console.error('WebApp TTS mp3 xato:', e.message);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+    webJobUpdate(job, 92, 'encode');
+    chargeTtsExtra(uid, p.over);
+    addHistory(uid, { t: Date.now(), text: p.text, s: { ...getSettings(uid), speed: p.speed, character: p.character } });
+    addUsage(uid, 'tts', p.text.slice(0, 120));
+    scheduleSave();
+    const fname = isOgg ? 'ovoz.ogg' : 'ovoz.mp3';
+    const token = webStoreFile(outBuf, isOgg ? 'audio/ogg' : 'audio/mpeg', fname);
+    webJobDone(job, {
+      url: '/api/app/file/' + token,
+      filename: fname,
+      used: p.len,
+      over: p.over,
+      extraLeft: ttsExtraChars.get(uid) || 0,
+      limit: ttsLimitFor(uid),
+    });
+  } catch (e) {
+    console.error('WebApp TTS xato:', e.message);
+    const quota = /quota_exceeded|quota|credits|limit/i.test(e.message || '');
+    webJobFail(job, quota ? 'quota' : 'tts', quota ? "Ovoz xizmatining limiti tugagan. Keyinroq urinib ko'ring." : "Ovoz tayyorlanmadi. Qayta urinib ko'ring.");
+  } finally {
+    webTtsBusy.delete(uid);
+  }
 }
 
 function webStemBaseName(name) {
@@ -9026,11 +9363,9 @@ async function webRunStemsJob(job, buf, origName, opts) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stems-'));
   try {
     job.status = 'processing';
-    job.stage = 'probe';
+    webJobUpdate(job, 4, 'probe');
     const src = path.join(dir, 'input');
     fs.writeFileSync(src, buf);
-    const ch = await probeChannels(src);
-    if (ch && ch < 2) throw Object.assign(new Error('mono_audio'), { code: 'mono' });
     const dur = await probeDurSafe(src);
     if (!dur) throw Object.assign(new Error('bad_audio'), { code: 'bad_audio' });
     let start = Number(opts.start);
@@ -9040,48 +9375,45 @@ async function webRunStemsJob(job, buf, origName, opts) {
     if (!Number.isFinite(end) || end <= 0 || end > dur) end = dur;
     if (end - start < 3) throw Object.assign(new Error('short'), { code: 'short' });
     if (end - start > WEB_STEMS_MAX_SEC) end = start + WEB_STEMS_MAX_SEC;
-    job.stage = 'cut';
-    const wavO = path.join(dir, 'orig.wav');
-    await ffRun([
-      '-y', '-hide_banner', '-loglevel', 'error',
-      '-ss', start.toFixed(3), '-t', (end - start).toFixed(3), '-i', src,
-      '-vn', '-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le', wavO,
-    ], 600000);
-    job.stage = 'split';
-    const wavV = path.join(dir, 'voc.wav');
-    const wavM = path.join(dir, 'mus.wav');
-    await pyRun([path.join(__dirname, 'stemsplit.py'), wavO, wavV, wavM], 600000);
-    job.stage = 'encode';
+    const len = end - start;
     const mode = ['both', 'vocals', 'music'].includes(opts.mode) ? opts.mode : 'both';
     const base = webStemBaseName(origName);
+    webJobUpdate(job, 10, 'cut');
+    const wavO = path.join(dir, 'orig.wav');
+    // Har qanday audio (mono ham) stereo 44.1 kHz wav ga keltiriladi
+    await ffRun([
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-ss', start.toFixed(3), '-t', len.toFixed(3), '-i', src,
+      '-vn', '-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le', wavO,
+    ], 600000);
     const files = {};
-    const parts = [
-      ['vocals', wavV, 'vokal'],
-      ['music', wavM, 'musiqa'],
-    ];
-    for (const [key, wav, label] of parts) {
-      if (mode !== 'both' && mode !== key) continue;
-      const mp3 = path.join(dir, key + '.mp3');
-      await ffRun(['-y', '-hide_banner', '-loglevel', 'error', '-i', wav, '-vn', '-ar', '44100', '-b:a', '192k', mp3], 300000);
-      const b = fs.readFileSync(mp3);
-      const fname = `${label}-${base}.mp3`;
-      files[key] = {
-        url: '/api/app/file/' + webStoreFile(b, 'audio/mpeg', fname),
-        name: fname,
-        size: b.length,
-      };
+    let method = 'free';
+    let note = '';
+    if (ELEVEN_KEY) {
+      try {
+        await webStemsAI(job, dir, wavO, len, mode, base, files);
+        method = 'ai';
+      } catch (e) {
+        console.error("Stems AI xato, bepul usulga o'tamiz:", e.message);
+        note = e.code === 'quota' || e.code === 'auth'
+          ? 'AI limiti tugagan, bepul usul ishlatildi.'
+          : 'Bepul usul ishlatildi.';
+        for (const k of Object.keys(files)) delete files[k];
+      }
+    }
+    if (method !== 'ai') {
+      await webStemsLocal(job, dir, wavO, mode, base, files);
+      webJobUpdate(job, 95, 'encode');
     }
     job.files = files;
-    job.duration = Math.round((end - start) * 10) / 10;
-    job.status = 'done';
-    job.stage = 'done';
-    addUsage(job.uid, 'stems', `${base} — ${Math.round(end - start)} soniya`);
+    job.duration = Math.round(len * 10) / 10;
+    job.result = { method, note };
+    addUsage(job.uid, 'stems', `${base} — ${Math.round(len)} soniya`);
     scheduleSave();
+    webJobDone(job, job.result);
   } catch (e) {
     console.error('Stems xato:', e.message);
-    job.status = 'error';
-    job.stage = 'error';
-    job.error = webStemsErrorText(e);
+    webJobFail(job, (e && e.code) || 'stems', webStemsErrorText(e));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -9786,6 +10118,15 @@ async function webHandleApi(req, res, url) {
       return webJson(res, 200, webAccountPayload(uid, auth.user));
     }
 
+    // --- Umumiy ish holati (barcha xizmatlar uchun jarayon foizi) ---
+    if (p.startsWith('/api/app/job/') && req.method === 'GET') {
+      const job = webJobs.get(p.slice('/api/app/job/'.length));
+      if (!job || job.uid !== uid) {
+        return webJson(res, 404, { ok: false, error: 'job', message: 'Ish topilmadi. Qayta yuboring.' });
+      }
+      return webJson(res, 200, webJobPayload(job));
+    }
+
     // --- Matndan ovozga (TTS) ---
     if (p === '/api/app/tts' && req.method === 'POST') {
       if (!(await webRequireSubscribed(res, uid))) return;
@@ -9826,56 +10167,10 @@ async function webHandleApi(req, res, url) {
         return webJson(res, 409, { ok: false, error: 'busy', message: 'Oldingi ovoz tayyorlanmoqda. Biroz kuting.' });
       }
       webTtsBusy.add(uid);
-      try {
-        const audio = await textToSpeech(text, uid, voiceOverride, { speed, character });
-        const over = Math.max(0, len - TTS_FREE_CHARS);
-        chargeTtsExtra(uid, over);
-        addHistory(uid, { t: Date.now(), text, s: { ...getSettings(uid), speed, character } });
-        addUsage(uid, 'tts', text.slice(0, 120));
-        scheduleSave();
-        // Telegram WebView'da ogg ba'zi qurilmalarda ijrolanmaydi: barcha qurilmada ishlashi uchun MP3 ga aylantiramiz
-        let outBuf = audio;
-        let isOgg = audio.length > 4 && audio.slice(0, 4).toString('latin1') === 'OggS';
-        if (isOgg) {
-          const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'web-tts-'));
-          try {
-            const src = path.join(dir, 'in.ogg');
-            const dst = path.join(dir, 'out.mp3');
-            fs.writeFileSync(src, audio);
-            await ffRun(['-y', '-hide_banner', '-loglevel', 'error', '-i', src, '-vn', '-ar', '44100', '-b:a', '128k', dst], 120000);
-            const mp3 = fs.readFileSync(dst);
-            if (mp3.length > 512) {
-              outBuf = mp3;
-              isOgg = false;
-            }
-          } catch (e) {
-            console.error('WebApp TTS mp3 xato:', e.message);
-          } finally {
-            fs.rmSync(dir, { recursive: true, force: true });
-          }
-        }
-        const fname = isOgg ? 'ovoz.ogg' : 'ovoz.mp3';
-        const token = webStoreFile(outBuf, isOgg ? 'audio/ogg' : 'audio/mpeg', fname);
-        return webJson(res, 200, {
-          ok: true,
-          url: '/api/app/file/' + token,
-          filename: fname,
-          used: len,
-          over,
-          extraLeft: ttsExtraChars.get(uid) || 0,
-          limit: ttsLimitFor(uid),
-        });
-      } catch (e) {
-        console.error('WebApp TTS xato:', e.message);
-        const quota = /quota_exceeded|quota|credits|limit/i.test(e.message || '');
-        return webJson(res, 502, {
-          ok: false,
-          error: 'tts',
-          message: quota ? "Ovoz xizmatining limiti tugagan. Keyinroq urinib ko'ring." : "Ovoz tayyorlanmadi. Qayta urinib ko'ring.",
-        });
-      } finally {
-        webTtsBusy.delete(uid);
-      }
+      const job = webNewJob(uid, 'tts');
+      const over = Math.max(0, len - TTS_FREE_CHARS);
+      webRunTtsJob(job, uid, { text, len, over, voiceOverride, speed, character }).catch(() => {});
+      return webJson(res, 200, { ok: true, jobId: job.id });
     }
 
     // --- TTS paketini hisob raqamidagi puldan sotib olish ---
@@ -10022,7 +10317,63 @@ async function webHandleApi(req, res, url) {
       });
     }
 
-    // --- Qo'shiqdan vokal va musiqani ajratish (ElevenLabs kreditisiz) ---
+    // --- Qo'shiq ovozini almashtirish (Mini App) ---
+    if (p === '/api/app/cover' && req.method === 'POST') {
+      if (!(await webRequireSubscribed(res, uid))) return;
+      const boundary = webMultipartBoundary(req);
+      if (!boundary) return webJson(res, 400, { ok: false, error: 'format', message: "So'rov formati noto'g'ri." });
+      let raw;
+      try {
+        raw = await webReadBody(req, COVER_MAX_MB * 1024 * 1024 + 1024 * 1024);
+      } catch (e) {
+        if (e.code === 'big') return webJson(res, 413, { ok: false, error: 'big', message: `Fayl juda katta. ${COVER_MAX_MB} MB dan kichik audio yuklang.` });
+        throw e;
+      }
+      const { fields, files } = parseMultipart(raw, boundary);
+      const audio = files.find((f) => f.field === 'audio') || files[0];
+      if (!audio || !audio.data.length) {
+        return webJson(res, 400, { ok: false, error: 'no_audio', message: 'Audio fayl yuklang.' });
+      }
+      if (audio.data.length > COVER_MAX_MB * 1024 * 1024) {
+        return webJson(res, 413, { ok: false, error: 'big', message: `Fayl juda katta. ${COVER_MAX_MB} MB dan kichik audio yuklang.` });
+      }
+      const free = coverIsFree(uid);
+      const cred = coverCredits.get(uid) || 0;
+      const trialLeft = coverTrialLeft(uid);
+      if (!free && cred <= 0 && trialLeft <= 0) {
+        return webJson(res, 402, {
+          ok: false,
+          error: 'cover_pay',
+          message: `Bepul sinovlaringiz tugadi (${COVER_FREE_TRIALS}/${COVER_FREE_TRIALS}). Narx: ${fmtSom(coverPrice)} so'm.`,
+          price: coverPrice,
+        });
+      }
+      if (webCoverBusy.has(uid)) {
+        return webJson(res, 409, { ok: false, error: 'busy', message: "Oldingi qo'shiq hali ishlanmoqda. U tugagach, yana urinib ko'ring." });
+      }
+      const mode = ['voice', 'mix', 'both'].includes(fields.mode) ? fields.mode : 'both';
+      const voice = webResolveCoverVoice(uid, fields.voice);
+      let refund = null;
+      if (!free) {
+        if (cred > 0) {
+          if (cred <= 1) coverCredits.delete(uid);
+          else coverCredits.set(uid, cred - 1);
+          refund = { type: 'credit' };
+        } else {
+          coverTrials.set(uid, (coverTrials.get(uid) || 0) + 1);
+          refund = { type: 'trial' };
+        }
+        scheduleSave();
+      }
+      webCoverBusy.add(uid);
+      const job = webNewJob(uid, 'cover');
+      const payload = audio.data;
+      const run = () => webRunCoverJob(job, uid, payload, voice, mode, refund);
+      webCoverChain = webCoverChain.then(run, run).then(() => {}, () => {});
+      return webJson(res, 200, { ok: true, jobId: job.id });
+    }
+
+    // --- Qo'shiqdan vokal va musiqani ajratish (Mini App) ---
     if (p === '/api/app/stems' && req.method === 'POST') {
       if (!(await webRequireSubscribed(res, uid))) return;
       const boundary = webMultipartBoundary(req);
@@ -10042,13 +10393,13 @@ async function webHandleApi(req, res, url) {
       if (audio.data.length > WEB_AUDIO_MAX_BYTES) {
         return webJson(res, 413, { ok: false, error: 'big', message: 'Fayl juda katta. 30 MB dan kichik audio yuklang.' });
       }
-      const jobId = randomBytes(12).toString('hex');
-      const job = { id: jobId, uid, status: 'queued', stage: 'queued', error: null, files: null, created: Date.now() };
-      webJobs.set(jobId, job);
+      const job = webNewJob(uid, 'stems');
+      const payload = audio.data;
+      const fname = audio.filename;
       const opts = { start: fields.start, end: fields.end, mode: fields.mode };
-      const run = () => webRunStemsJob(job, audio.data, audio.filename, opts);
+      const run = () => webRunStemsJob(job, payload, fname, opts);
       webStemsChain = webStemsChain.then(run, run).then(() => {}, () => {});
-      return webJson(res, 200, { ok: true, jobId });
+      return webJson(res, 200, { ok: true, jobId: job.id });
     }
 
     if (p.startsWith('/api/app/stems/') && req.method === 'GET') {
@@ -10057,14 +10408,7 @@ async function webHandleApi(req, res, url) {
       if (!job || job.uid !== uid) {
         return webJson(res, 404, { ok: false, error: 'job', message: 'Ish topilmadi. Qayta yuboring.' });
       }
-      return webJson(res, 200, {
-        ok: true,
-        status: job.status,
-        stage: job.stage,
-        error: job.error || null,
-        files: job.files || null,
-        duration: job.duration || null,
-      });
+      return webJson(res, 200, webJobPayload(job));
     }
 
     // --- Rasmlarni PDF ga aylantirish ---

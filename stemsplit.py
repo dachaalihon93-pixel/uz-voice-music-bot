@@ -129,6 +129,10 @@ def main():
         wm.setframerate(sr)
         for a in range(0, n, seg):
             b = min(n, a + seg)
+            try:
+                print('PROGRESS %d' % int(100 * b / max(1, n)), flush=True)
+            except Exception:
+                pass
             rs = max(0, a - MARGIN)
             re = min(n, b + MARGIN)
             o = read_slice(wo, rs, re)

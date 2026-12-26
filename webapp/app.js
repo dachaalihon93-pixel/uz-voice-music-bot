@@ -11,6 +11,7 @@
     tab: 'home',
     ttsInit: false,
     stem: { file: null, url: '', duration: 0, channels: 0, start: 0, end: 0, mode: 'both', busy: false, peaks: [] },
+    cover: { file: null, url: '', busy: false, voice: '', mode: 'both' },
     tts: { voice: '', speed: 'normal', character: 'normal', busy: false },
     pdf: { files: [], tab: 'images' },
     admin: { section: '', userBack: 'users', userPage: 0, userQ: '', pick: false },
@@ -66,6 +67,49 @@
   function initials(name) {
     const s = String(name || 'U').trim();
     return s ? s[0].toUpperCase() : 'U';
+  }
+
+  // ---------- Progress bar (foiz bilan) ----------
+  function setPct(prefix, pct, text) {
+    const p = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+    const bar = $(prefix + 'Bar');
+    const pctEl = $(prefix + 'Pct');
+    const stageEl = $(prefix + 'StageText');
+    if (bar) bar.style.width = p + '%';
+    if (pctEl) pctEl.textContent = p + '%';
+    if (stageEl && text) stageEl.textContent = text;
+  }
+
+  function fakeProgress(prefix, stages, target) {
+    let pct = 4;
+    setPct(prefix, pct, stages[0]);
+    const timer = setInterval(() => {
+      pct = Math.min(target || 88, pct + 3 + Math.random() * 7);
+      const idx = Math.min(stages.length - 1, Math.floor((pct / 100) * stages.length));
+      setPct(prefix, pct, stages[idx]);
+    }, 260);
+    return () => clearInterval(timer);
+  }
+
+  function pollJob(jobId, onJob) {
+    return new Promise((resolve, reject) => {
+      const tick = async () => {
+        try {
+          const j = await api('/api/app/job/' + jobId);
+          if (onJob) onJob(j);
+          if (j.status === 'done') return resolve(j);
+          if (j.status === 'error') {
+            const err = new Error(j.error || "Xatolik yuz berdi.");
+            err.data = { error: j.errorCode || 'error' };
+            return reject(err);
+          }
+          setTimeout(tick, 900);
+        } catch (e) {
+          reject(e);
+        }
+      };
+      tick();
+    });
   }
 
   async function api(path, opts = {}) {
@@ -128,6 +172,16 @@
   }
 
   // ---------- Navigation ----------
+  const TAB_OF = {
+    home: 'home',
+    services: 'services',
+    account: 'account',
+    stems: 'services',
+    cover: 'services',
+    tts: 'services',
+    pdf: 'services',
+    admin: '',
+  };
   function updateBackButton() {
     if (!tg || !tg.BackButton) return;
     try {
@@ -135,18 +189,32 @@
       else tg.BackButton.hide();
     } catch (e) {}
   }
+  function goBack() {
+    if (sheetOpen()) {
+      closeSheet();
+      return;
+    }
+    if (S.tab === 'admin') {
+      switchTab('account');
+      return;
+    }
+    if (['stems', 'cover', 'tts', 'pdf'].includes(S.tab)) {
+      switchTab('services');
+      return;
+    }
+    if (S.tab !== 'home') switchTab('home');
+  }
   function switchTab(tab) {
     S.tab = tab;
     document.querySelectorAll('.screen').forEach((el) => el.classList.toggle('active', el.id === 'screen-' + tab));
-    document.querySelectorAll('.tab').forEach((el) => el.classList.toggle('active', el.dataset.tab === tab));
+    const tabKey = TAB_OF[tab] || '';
+    document.querySelectorAll('.tab').forEach((el) => el.classList.toggle('active', el.dataset.tab === tabKey));
+    // Admin panel alohida panel: ochilganda foydalanuvchi tabbar yashiriladi
+    document.body.classList.toggle('admin-mode', tab === 'admin');
     window.scrollTo(0, 0);
     updateBackButton();
-    if (tab === 'account') {
-      loadMe().catch(() => {});
-    }
-    if (tab === 'admin') {
-      loadMe().catch(() => {});
-    }
+    if (tab === 'account' || tab === 'admin') loadMe().catch(() => {});
+    if (tab === 'cover') renderCover();
     haptic('light');
   }
 
@@ -161,6 +229,7 @@
     if (!S.me) return;
     renderHome();
     renderTts();
+    renderCover();
     renderAccount();
     renderAdmin();
   }
@@ -264,12 +333,23 @@
     $('ttsBusy').classList.remove('hidden');
     $('ttsResult').classList.add('hidden');
     $('ttsAudioErr').classList.add('hidden');
+    setPct('tts', 2, 'Yuborilmoqda...');
     haptic('light');
+    const TTS_STAGES = {
+      queued: 'Navbatga qo\'yildi...',
+      generate: 'Matn ovozga aylantirilmoqda...',
+      convert: 'MP3 tayyorlanmoqda...',
+      encode: 'Fayl saqlanmoqda...',
+      done: 'Tayyor!',
+    };
     try {
-      const res = await api('/api/app/tts', {
+      const start = await api('/api/app/tts', {
         method: 'POST',
         json: { text, voice: S.tts.voice, speed: S.tts.speed, character: S.tts.character },
       });
+      const job = await pollJob(start.jobId, (j) => setPct('tts', j.progress, TTS_STAGES[j.stage] || 'Ovoz tayyorlanmoqda...'));
+      const res = job.result;
+      setPct('tts', 100, 'Tayyor!');
       $('ttsAudioErr').classList.add('hidden');
       $('ttsAudio').src = res.url;
       const dl = $('ttsDownload');
@@ -296,6 +376,15 @@
 
   // ---------- Stems ----------
   let stemAudioCtx = null;
+
+  const STEM_STAGES = {
+    queued: "Navbatga qo'yildi...",
+    probe: 'Fayl tekshirilmoqda...',
+    cut: 'Kerakli qism kesilmoqda...',
+    split: 'Vokal va musiqa ajratilmoqda...',
+    encode: 'MP3 fayllar tayyorlanmoqda...',
+    done: 'Tayyor!',
+  };
 
   function stemError(msg) {
     const el = $('stemError');
@@ -447,9 +536,6 @@
     $('stemFileDesc').textContent = `${fmtSize(file.size)} · ${fmtTime(duration)}` + (channels === 1 ? ' · mono' : channels === 2 ? ' · stereo' : '');
     drawWave(peaks);
     setupTrimSliders();
-    if (channels === 1) {
-      stemError("Bu qo'shiq bitta kanalli (mono). Ajratish uchun stereo qo'shiq yuklang.");
-    }
   }
 
   function setupTrimSliders() {
@@ -498,50 +584,13 @@
     $('stemLenLabel').textContent = `Tanlangan qism: ${fmtTime(len)}` + (len > 600 ? ' · 10 daqiqadan qisqartiriladi' : '');
   }
 
-  function setStemStage(stage, failed) {
-    const order = ['cut', 'split', 'encode'];
-    const activeIdx = order.indexOf(stage);
-    document.querySelectorAll('#stemSteps .step').forEach((el) => {
-      const i = order.indexOf(el.dataset.step);
-      el.classList.remove('active', 'done');
-      if (failed) return;
-      if (activeIdx >= 0) {
-        if (i < activeIdx) el.classList.add('done');
-        else if (i === activeIdx) el.classList.add('active');
-      } else if (i === 0) {
-        el.classList.add('active');
-      }
-    });
-    const texts = {
-      queued: 'Navbatga qo\'yildi...',
-      probe: 'Fayl tekshirilmoqda...',
-      cut: 'Kerakli qism kesilmoqda...',
-      split: 'Vokal va musiqa ajratilmoqda...',
-      encode: 'MP3 fayllar tayyorlanmoqda...',
-      done: 'Tayyor!',
-    };
-    $('stemStageText').textContent = texts[stage] || 'Ishlanmoqda...';
-  }
-
-  function pollStem(jobId) {
-    return new Promise((resolve, reject) => {
-      const tick = async () => {
-        try {
-          const j = await api('/api/app/stems/' + jobId);
-          if (j.status === 'done') return resolve(j);
-          if (j.status === 'error') return reject(new Error(j.error || "Ajratib bo'lmadi."));
-          if (j.stage) setStemStage(j.stage);
-          setTimeout(tick, 1400);
-        } catch (e) {
-          reject(e);
-        }
-      };
-      tick();
-    });
-  }
-
   function showStemResult(j, mode) {
     $('stemProgress').classList.add('hidden');
+    const noteEl = $('stemNote');
+    if (noteEl) {
+      const r = j.result || {};
+      noteEl.textContent = r.method === 'ai' ? '✨ Yuqori sifatli ajratish' : (r.note || 'Bepul usul');
+    }
     const labels = { vocals: '🎤 Asl vokal', music: '🎹 Musiqa (vokalsiz)' };
     const parts = [];
     if (j.files && j.files.vocals) parts.push(['vocals', j.files.vocals]);
@@ -564,10 +613,6 @@
 
   async function runStems() {
     if (S.stem.busy || !S.stem.file) return;
-    if (S.stem.channels === 1) {
-      stemError("Bu qo'shiq bitta kanalli (mono). Ajratish uchun stereo qo'shiq yuklang.");
-      return;
-    }
     if (S.stem.duration && S.stem.end - S.stem.start < 3) {
       toast("Tanlangan qism juda qisqa. Kamida 3 soniya bo'lsin.", 'err');
       return;
@@ -576,7 +621,7 @@
     stemError('');
     $('stemResult').classList.add('hidden');
     $('stemProgress').classList.remove('hidden');
-    setStemStage('queued');
+    setPct('stem', 2, STEM_STAGES.queued);
     $('stemGoBtn').disabled = true;
     haptic('medium');
     try {
@@ -586,7 +631,8 @@
       fd.append('end', String(S.stem.end));
       fd.append('mode', S.stem.mode);
       const res = await api('/api/app/stems', { method: 'POST', body: fd });
-      const out = await pollStem(res.jobId);
+      const out = await pollJob(res.jobId, (j) => setPct('stem', j.progress, STEM_STAGES[j.stage] || 'Ishlanmoqda...'));
+      setPct('stem', 100, 'Tayyor!');
       showStemResult(out, S.stem.mode);
       haptic('success');
     } catch (e) {
@@ -610,6 +656,147 @@
     $('stemEditor').classList.add('hidden');
     $('stemFile').value = '';
     $('stemPreview').removeAttribute('src');
+  }
+
+  // ---------- Cover (ovozni almashtirish) ----------
+  function coverErrorShow(msg) {
+    const el = $('coverError');
+    if (!el) return;
+    if (!msg) {
+      el.classList.add('hidden');
+      el.textContent = '';
+      return;
+    }
+    el.textContent = msg;
+    el.classList.remove('hidden');
+  }
+
+  function renderCover() {
+    const me = S.me;
+    if (!me || !$('coverInfo')) return;
+    const cv = me.cover || {};
+    $('coverInfo').textContent =
+      (cv.free ? '🎁 Sizga bepul' : `🎁 Bepul sinov: ${cv.trialsLeft} / ${cv.trialsTotal} ta`) +
+      ` · ✅ To'langan: ${cv.credits} ta · 💵 Narx: ${fmtSom(cv.price)} so'm`;
+    const b = $('coverBuyBtn');
+    b.textContent = cv.free ? 'Bepul' : cv.credits > 0 ? 'Yana sotib olish' : 'Sotib olish';
+    const voices = me.voices || [];
+    if (!voices.some((v) => v.id === S.cover.voice)) {
+      const clone = voices.find((v) => !v.builtin);
+      S.cover.voice = clone ? clone.id : 'builtin:' + (me.settings.gender || 'female');
+    }
+    $('coverVoices').innerHTML = voices
+      .map((v) => {
+        const em = v.builtin ? (v.gender === 'male' ? '👦' : '👧') : '🗣';
+        return `<button class="voice-btn${v.id === S.cover.voice ? ' active' : ''}" type="button" data-cvoice="${esc(v.id)}"><span class="vem">${em}</span><span class="vname">${esc(v.name)}</span></button>`;
+      })
+      .join('');
+  }
+
+  function resetCoverResult() {
+    $('coverResult').classList.add('hidden');
+    $('coverResultCards').innerHTML = '';
+    coverErrorShow('');
+  }
+
+  function pickCoverFile(file) {
+    if (!file) return;
+    if (file.size > 20 * 1024 * 1024) {
+      coverErrorShow('Fayl juda katta. 20 MB dan kichik audio yuklang.');
+      return;
+    }
+    resetCoverResult();
+    if (S.cover.url) {
+      try { URL.revokeObjectURL(S.cover.url); } catch (e) {}
+    }
+    S.cover.file = file;
+    S.cover.url = URL.createObjectURL(file);
+    $('coverEditor').classList.remove('hidden');
+    $('coverFileName').textContent = file.name;
+    $('coverFileDesc').textContent = `${fmtSize(file.size)} · tayyor`;
+  }
+
+  function resetCover() {
+    resetCoverResult();
+    if (S.cover.url) {
+      try { URL.revokeObjectURL(S.cover.url); } catch (e) {}
+    }
+    S.cover = { file: null, url: '', busy: false, voice: S.cover.voice, mode: S.cover.mode };
+    $('coverEditor').classList.add('hidden');
+    $('coverFile').value = '';
+    $('coverProgress').classList.add('hidden');
+  }
+
+  const COVER_STAGES = {
+    queued: "Navbatga qo'yildi...",
+    probe: 'Fayl tekshirilmoqda...',
+    convert: 'Ovoz almashtirilmoqda...',
+    encode: 'MP3 tayyorlanmoqda...',
+    done: 'Tayyor!',
+  };
+
+  function showCoverResult(j) {
+    $('coverProgress').classList.add('hidden');
+    const f = j.files || {};
+    const r = j.result || {};
+    const parts = [];
+    if (f.voice) parts.push(['🎤 Faqat ovoz', f.voice]);
+    if (f.mix) parts.push(['🎶 Musiqa bilan', f.mix]);
+    $('coverResultCards').innerHTML = parts
+      .map(
+        ([label, file]) =>
+          `<div class="card res-card">` +
+          `<div class="res-title">${label}</div>` +
+          `<div class="res-meta">${esc(file.name)} · ${fmtSize(file.size)}</div>` +
+          `<audio class="res-audio" controls preload="metadata" src="${esc(file.url)}"></audio>` +
+          `<a class="btn btn-soft btn-sm btn-block" href="${esc(file.url)}" download="${esc(file.name)}">⬇️ Yuklab olish</a>` +
+          `</div>`
+      )
+      .join('');
+    const left = r.free
+      ? ''
+      : r.trialsLeft > 0
+        ? ` · 🎁 Bepul sinov: yana ${r.trialsLeft} ta`
+        : r.credits > 0
+          ? ` · ✅ To'langan: ${r.credits} ta`
+          : '';
+    $('coverResultSub').textContent =
+      `${r.voiceName ? 'Ovoz: ' + r.voiceName + ' · ' : ''}${fmtTime(j.duration || 0)}${left}`;
+    $('coverResult').classList.remove('hidden');
+    $('coverResult').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    renderCover();
+  }
+
+  async function runCover() {
+    if (S.cover.busy || !S.cover.file) return;
+    S.cover.busy = true;
+    coverErrorShow('');
+    $('coverResult').classList.add('hidden');
+    $('coverProgress').classList.remove('hidden');
+    setPct('cover', 2, COVER_STAGES.queued);
+    $('coverGoBtn').disabled = true;
+    haptic('medium');
+    try {
+      const fd = new FormData();
+      fd.append('audio', S.cover.file, S.cover.file.name);
+      fd.append('voice', S.cover.voice);
+      fd.append('mode', S.cover.mode);
+      const res = await api('/api/app/cover', { method: 'POST', body: fd });
+      const out = await pollJob(res.jobId, (j) => setPct('cover', j.progress, COVER_STAGES[j.stage] || 'Ovoz almashtirilmoqda...'));
+      setPct('cover', 100, 'Tayyor!');
+      showCoverResult(out);
+      haptic('success');
+      loadMe().catch(() => {});
+    } catch (e) {
+      $('coverProgress').classList.add('hidden');
+      if (!maybeSubscribe(e)) {
+        coverErrorShow(e.message || "Ovoz almashtirilmadi. Qayta urinib ko'ring.");
+        if (e.data && e.data.error === 'cover_pay') renderCover();
+      }
+    } finally {
+      S.cover.busy = false;
+      $('coverGoBtn').disabled = false;
+    }
   }
 
   // ---------- PDF ----------
@@ -661,18 +848,22 @@
     $('pdfResult').classList.add('hidden');
     $('pdfBusy').classList.remove('hidden');
     haptic('light');
+    const stop = fakeProgress('pdf', ['Yuklanmoqda...', 'Rasmlar tayyorlanmoqda...', "PDF yig'ilmoqda..."], 88);
     try {
       const fd = new FormData();
       for (const f of S.pdf.files) fd.append('images', f.file, f.file.name);
       fd.append('title', $('pdfImgTitle').value.trim());
       const res = await api('/api/app/pdf/images', { method: 'POST', body: fd });
+      stop();
+      setPct('pdf', 100, 'Tayyor!');
       showPdfResult(res, `${res.pages} bet`);
       haptic('success');
     } catch (e) {
+      stop();
       if (!maybeSubscribe(e)) toast(e.message || "PDF tayyorlanmadi.", 'err');
     } finally {
       btn.disabled = false;
-      $('pdfBusy').classList.add('hidden');
+      setTimeout(() => $('pdfBusy').classList.add('hidden'), 350);
     }
   }
 
@@ -688,15 +879,19 @@
     $('pdfResult').classList.add('hidden');
     $('pdfBusy').classList.remove('hidden');
     haptic('light');
+    const stop = fakeProgress('pdf', ['Tayyorlanmoqda...', "Sahifalar yig'ilmoqda...", "PDF yig'ilmoqda..."], 88);
     try {
       const res = await api('/api/app/pdf/text', { method: 'POST', json: { text, title: $('pdfTextTitle').value.trim() } });
+      stop();
+      setPct('pdf', 100, 'Tayyor!');
       showPdfResult(res, `${res.pages || 1} bet`);
       haptic('success');
     } catch (e) {
+      stop();
       if (!maybeSubscribe(e)) toast(e.message || "PDF tayyorlanmadi.", 'err');
     } finally {
       btn.disabled = false;
-      $('pdfBusy').classList.add('hidden');
+      setTimeout(() => $('pdfBusy').classList.add('hidden'), 350);
     }
   }
 
@@ -736,6 +931,8 @@
     const coverBtn = $('accCoverBuy');
     coverBtn.textContent = me.cover.free ? 'Sizga bepul' : 'Sotib olish';
     coverBtn.setAttribute('data-price', String(me.cover.price));
+    const admBtn = $('accAdminBtn');
+    if (admBtn) admBtn.classList.toggle('hidden', !(me.admin && me.admin.isAdmin));
 
     const pending = me.deposit.pending || [];
     if (pending.length) {
@@ -912,24 +1109,29 @@
     });
   }
 
-  async function buyCover() {
-    const btn = $('accCoverBuy');
-    if (btn.disabled) return;
+  async function buyCover(btn) {
+    const b = btn || $('accCoverBuy');
+    if (!S.me) return;
     if (S.me.cover.free) {
-      switchTab('stems');
+      switchTab('cover');
       return;
     }
-    btn.disabled = true;
+    if (b && b.disabled) return;
+    if (b) b.disabled = true;
     try {
       const res = await api('/api/app/buy/cover', { method: 'POST', json: {} });
-      toast(res.message || "Sotib olindi.", 'ok');
+      toast(res.message || 'Sotib olindi.', 'ok');
       haptic('success');
       await loadMe();
     } catch (e) {
-      toast(e.message || "Sotib bo'lmadi.", 'err');
-      openTopupSheet();
+      if (e.data && e.data.error === 'blocked_account') {
+        toast(e.message || 'Hisob bloklangan.', 'err');
+      } else {
+        toast(e.message || "Sotib bo'lmadi.", 'err');
+        openTopupSheet();
+      }
     } finally {
-      btn.disabled = false;
+      if (b) b.disabled = false;
     }
   }
 
@@ -972,7 +1174,7 @@
     document.querySelectorAll('[data-goto]').forEach((el) => {
       el.addEventListener('click', () => switchTab(el.dataset.goto));
     });
-    $('homeBanner').addEventListener('click', () => switchTab('stems'));
+    $('homeBanner').addEventListener('click', () => switchTab('services'));
     $('topAvatar').addEventListener('click', () => switchTab('account'));
 
     // Sheet
@@ -1022,6 +1224,31 @@
     $('stemAgainBtn').addEventListener('click', resetStem);
     window.addEventListener('resize', () => {
       if (S.stem.peaks && S.stem.peaks.length) drawWave(S.stem.peaks);
+    });
+
+    // Cover
+    $('coverPickBtn').addEventListener('click', () => $('coverFile').click());
+    $('coverFile').addEventListener('change', (ev) => {
+      const f = ev.target.files && ev.target.files[0];
+      pickCoverFile(f);
+    });
+    $('coverChangeBtn').addEventListener('click', resetCover);
+    $('coverGoBtn').addEventListener('click', runCover);
+    $('coverAgainBtn').addEventListener('click', resetCover);
+    $('coverBuyBtn').addEventListener('click', () => buyCover($('coverBuyBtn')));
+    $('coverVoices').addEventListener('click', (ev) => {
+      const b = ev.target.closest('[data-cvoice]');
+      if (!b) return;
+      S.cover.voice = b.dataset.cvoice;
+      $('coverVoices').querySelectorAll('.voice-btn').forEach((x) => x.classList.toggle('active', x === b));
+      haptic('light');
+    });
+    $('coverMode').addEventListener('click', (ev) => {
+      const b = ev.target.closest('[data-cmode]');
+      if (!b) return;
+      S.cover.mode = b.dataset.cmode;
+      $('coverMode').querySelectorAll('.seg-btn').forEach((x) => x.classList.toggle('active', x === b));
+      haptic('light');
     });
 
     // TTS
@@ -1102,7 +1329,8 @@
     // Account
     $('accCopyBtn').addEventListener('click', () => copyText(S.me ? S.me.account.no : '', 'Hisob raqami nusxa olindi'));
     $('accTopupBtn').addEventListener('click', openTopupSheet);
-    $('accCoverBuy').addEventListener('click', buyCover);
+    $('accCoverBuy').addEventListener('click', () => buyCover($('accCoverBuy')));
+    $('accAdminBtn').addEventListener('click', () => switchTab('admin'));
     $('accPacks').addEventListener('click', async (ev) => {
       const b = ev.target.closest('[data-pack]');
       if (!b || b.disabled) return;
@@ -1150,30 +1378,48 @@
     { key: 'account', em: '🔎', name: 'Hisob raqam orqali', desc: "Pul o'tkazish, bloklash, yechish", perm: 'accountops' },
   ];
 
+  const ADMIN_GROUPS = [
+    { title: "💳 To'lov va moliya", keys: ['pending', 'payment', 'account'] },
+    { title: '👥 Foydalanuvchilar va xabarlar', keys: ['users', 'message', 'broadcast', 'perms'] },
+    { title: '📊 Statistika va tizim', keys: ['stats', 'usage', 'limits', 'mandatory', 'notices'] },
+  ];
+
   function renderAdmin() {
-    const tab = $('tabAdmin');
     const a = S.me && S.me.admin;
-    if (!tab) return;
-    tab.classList.toggle('hidden', !(a && a.isAdmin));
-    if (!(a && a.isAdmin)) return;
+    const menu = $('adminMenu');
+    if (!menu) return;
+    const accBtn = $('accAdminBtn');
+    if (accBtn) accBtn.classList.toggle('hidden', !(a && a.isAdmin));
+    if (!(a && a.isAdmin)) {
+      menu.innerHTML = '';
+      return;
+    }
     $('adminSub').textContent = a.isSuper
       ? "👑 Bosh admin — barcha bo'limlar ochiq."
       : 'Sizga berilgan ruxsatlar asosida faqat shu bo\'limlar ko\'rinadi.';
     const perms = a.perms || {};
-    const items = ADMIN_MENU.filter((m) => m.any || perms[m.perm]);
-    $('adminMenu').innerHTML = items
-      .map((m, i) => {
+    const byKey = {};
+    ADMIN_MENU.forEach((m) => { byKey[m.key] = m; });
+    let html = '';
+    let idx = 0;
+    for (const grp of ADMIN_GROUPS) {
+      const items = grp.keys.map((k) => byKey[k]).filter((m) => m && (m.any || perms[m.perm]));
+      if (!items.length) continue;
+      html += `<div class="section-title admin-cat">${esc(grp.title)}</div><div class="feature-grid">`;
+      for (const m of items) {
         const n = m.badge ? Number(a[m.badge]) || 0 : 0;
-        return (
+        html +=
           `<button class="feature" type="button" data-admin="${m.key}">` +
-          `<div class="feature-icon ${ADMIN_ICONS[i % ADMIN_ICONS.length]}">${m.em}</div>` +
+          `<div class="feature-icon ${ADMIN_ICONS[idx % ADMIN_ICONS.length]}">${m.em}</div>` +
           (n ? `<span class="feature-badge">${n}</span>` : '') +
           `<div class="feature-name">${esc(m.name)}</div>` +
           `<div class="feature-desc">${esc(m.desc)}</div>` +
-          `</button>`
-        );
-      })
-      .join('');
+          `</button>`;
+        idx++;
+      }
+      html += '</div>';
+    }
+    menu.innerHTML = html;
   }
 
   function adminApi(path, opts) {
@@ -1786,10 +2032,7 @@
         return;
       }
       if (tg && tg.BackButton) {
-        tg.BackButton.onClick(() => {
-          if (sheetOpen()) closeSheet();
-          else if (S.tab !== 'home') switchTab('home');
-        });
+        tg.BackButton.onClick(() => goBack());
       }
       await loadMe();
       bindAll();
