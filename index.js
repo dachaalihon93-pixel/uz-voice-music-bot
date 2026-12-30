@@ -62,15 +62,9 @@ function hasYtCookies() {
 
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const ELEVEN_KEY = process.env.ELEVENLABS_API_KEY;
-const AZURE_KEY = process.env.AZURE_SPEECH_KEY;
-const AZURE_REGION = process.env.AZURE_SPEECH_REGION;
-const AZURE_VOICE = process.env.AZURE_SPEECH_VOICE || 'uz-UZ-SardorNeural';
-const VOICE_ID = process.env.ELEVENLABS_VOICE_ID || 'EXAVITQu4vr4xnSDxMaL';
-const MODEL_ID = process.env.ELEVENLABS_MODEL_ID || 'eleven_v4';
-const LANGUAGE_CODE = process.env.ELEVENLABS_LANGUAGE_CODE || 'uz';
 
 if (!TOKEN) { console.error('TELEGRAM_BOT_TOKEN yo\'q'); process.exit(1); }
-if (!AZURE_KEY && !ELEVEN_KEY) { console.error('AZURE_SPEECH_KEY yoki ELEVENLABS_API_KEY yo\'q'); process.exit(1); }
+if (!ELEVEN_KEY) { console.error('ELEVENLABS_API_KEY yo\'q (cover moduli uchun kerak)'); process.exit(1); }
 
 const bot = new TelegramBot(TOKEN, { polling: false, request: { timeout: 120000 } });
 
@@ -818,7 +812,7 @@ const ttsAt = new Map();
 const TTS_WINDOW_MS = 10 * 60 * 1000;
 // chatId -> { speed, gender, character }
 const settings = new Map();
-// Klonlangan ovozlar: chatId -> [{ id: ElevenLabs voice_id, name, t }]
+// Klonlangan ovozlar: chatId -> [{ id, name, t, sample }]
 const clonedVoices = new Map();
 // Tanlangan klon ovoz: chatId -> voice_id
 const cloneSel = new Map();
@@ -854,107 +848,6 @@ function getSettings(chatId) {
     settings.set(chatId, normalizeSettings(s));
   }
   return settings.get(chatId);
-}
-
-// ---------- Matnni tozalash ----------
-const IPA_FIXES = [
-  ['matnni', '/ˈmɑtni/'],
-  ['matnning', '/ˈmɑtnɪŋ/'],
-  ['matni', '/ˈmɑtni/'],
-  ['matn', '/ˈmɑtn/'],
-];
-
-const UZ_IPA_MAP = {
-  a: 'ɑ', b: 'b', d: 'd', e: 'e', f: 'f', g: 'ɡ', h: 'h', i: 'i',
-  j: 'dʒ', k: 'k', l: 'l', m: 'm', n: 'n', o: 'o', p: 'p', q: 'q',
-  r: 'r', s: 's', t: 't', u: 'u', v: 'v', x: 'χ', y: 'j', z: 'z',
-  'ʃ': 'ʃ', 'ʧ': 'ʧ', 'ŋ': 'ŋ', 'ʁ': 'ʁ',
-};
-
-// O'zbekcha so'zni IPA ga o'giradi. Oxiri "i" bilan tugagan ko'p bo'g'inli
-// so'zlarda urg'uni birinchi bo'g'inga qo'yadi (i haddan tashqari cho'zilmasin).
-function uzWordToIpa(word) {
-  const lower = word.toLowerCase().replace(/[ʻ‘’`´']/g, "'");
-  const vowelCount = (lower.match(/[aeiou]/g) || []).length;
-  const endsWithI = lower.endsWith('i') && !lower.endsWith('iy');
-
-  let s = lower
-    .replace(/o'/g, 'o')
-    .replace(/g'/g, 'ʁ')
-    .replace(/sh/g, 'ʃ')
-    .replace(/ch/g, 'ʧ')
-    .replace(/ng/g, 'ŋ');
-
-  let ipa = '';
-  for (const ch of s) ipa += UZ_IPA_MAP[ch] ?? ch;
-
-  if (endsWithI && vowelCount >= 2) {
-    ipa = 'ˈ' + ipa;
-  }
-  return `/${ipa}/`;
-}
-
-// Faqat aniq noto'g'ri o'qiladigan so'zlarni IPA bilan tuzatamiz.
-// Boshqa so'zlarga urg'u qo'shmaymiz: model o'zbek tilini o'zi tabiiy o'qiydi.
-function applyPronunciationFixes(text) {
-  if (MODEL_ID !== 'eleven_v4' && MODEL_ID !== 'eleven_v4_turbo') return text;
-  let out = text;
-  for (const [word, ipa] of IPA_FIXES) {
-    const re = new RegExp(`(?<![\\p{L}])${word}(?![\\p{L}])`, 'giu');
-    out = out.replace(re, ipa);
-  }
-  return out;
-}
-
-// ---------- TTS ----------
-async function azureTTS(text) {
-  const safe = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  const ssml =
-    `<speak version='1.0' xml:lang='uz-UZ'>` +
-    `<voice name='${AZURE_VOICE}'>${safe}</voice></speak>`;
-  const res = await fetch(
-    `https://${AZURE_REGION}.tts.speech.microsoft.com/cognitiveservices/v1`,
-    {
-      method: 'POST',
-      headers: {
-        'Ocp-Apim-Subscription-Key': AZURE_KEY,
-        'Content-Type': 'application/ssml+xml',
-        'X-Microsoft-OutputFormat': 'ogg-48khz-16bit-mono-opus',
-      },
-      body: ssml,
-    }
-  );
-  if (!res.ok) {
-    const err = await res.text().catch(() => '');
-    throw new Error(`Azure TTS ${res.status}: ${err.slice(0, 200)}`);
-  }
-  return Buffer.from(await res.arrayBuffer());
-}
-
-// Gaplar orasiga chuqur nafas olish/olish belgisini mos joylarga qo'yadi
-function addBreaths(text, breath) {
-  const raw = text.replace(/\r/g, '').replace(/[ \t]+/g, ' ').trim();
-  if (!raw) return raw;
-  const found = raw.match(/[^.!?…]+[.!?…]+["»”']*|[^.!?…]+$/g) || [];
-  const sentences = found.map((s) => s.trim()).filter(Boolean);
-  if (!sentences.length) return raw;
-  const last = sentences[sentences.length - 1];
-  if (!/[.!?…]["»”']*$/.test(last)) sentences[sentences.length - 1] = last + '.';
-  const totalLen = sentences.join(' ').length;
-  if (sentences.length >= 2 && totalLen >= 50) {
-    sentences[0] = sentences[0] + ' ' + breath;
-  }
-  if (sentences.length >= 4 && totalLen >= 220) {
-    sentences[sentences.length - 1] = breath + ' ' + sentences[sentences.length - 1];
-  }
-  // Bitta uzun gap bo'lsa, birinchi verguldan keyin nafas olamiz
-  if (sentences.length === 1 && totalLen >= 120) {
-    const i = sentences[0].search(/[,:;]\s/);
-    if (i > 25) {
-      sentences[0] = sentences[0].slice(0, i + 1) + ' ' + breath + ' ' + sentences[0].slice(i + 1).trim();
-    }
-  }
-  return sentences.join(' ');
 }
 
 // ---------- Ovoz kalitlari ----------
@@ -1025,64 +918,6 @@ function isTtsKeyMessage(text) {
   return !!m && Object.prototype.hasOwnProperty.call(TTS_TAGS, m[1].toLowerCase());
 }
 
-// Har bir harakterga mos tabiiy matn tuzamiz: yo'nalish tegi + nafas
-function buildSpokenText(text, charOpt, speedOpt) {
-  let t = applyPronunciationFixes(replaceTtsKeys(text));
-  t = addBreaths(t, charOpt.breath || '[inhales deeply]');
-  const head = [charOpt.direction];
-  if (speedOpt && speedOpt.id !== 'normal' && charOpt.pace && charOpt.pace[speedOpt.id]) {
-    head.push(charOpt.pace[speedOpt.id]);
-  }
-  return head.filter(Boolean).join(' ') + ' ' + t;
-}
-
-async function elevenTTS(text, userSettings, chatId, voiceOverride) {
-  const gender = GENDERS.find((g) => g.id === userSettings.gender) || GENDERS[1];
-  const speedOpt = SPEEDS.find((s) => s.id === userSettings.speed) || SPEEDS[1];
-  const charOpt = CHARACTERS.find((c) => c.id === userSettings.character) || CHARACTERS[0];
-  const clone = chatId ? selectedClone(chatId) : null;
-  const voiceId = voiceOverride || (clone ? clone.id : (gender.voiceId || VOICE_ID));
-  const isV4 = MODEL_ID === 'eleven_v4' || MODEL_ID === 'eleven_v4_turbo';
-  // v4 da tezlik va uslub regulyatorlari yo'q: tezlikni audio teg orqali beramiz
-  const spokenText = isV4
-    ? buildSpokenText(text, charOpt, speedOpt)
-    : (charOpt.tag ? charOpt.tag + ' ' : '') + replaceTtsKeys(text);
-
-  const url = `https://api.elevenlabs.io/v1/text-to-speech/${voiceId}?output_format=opus_48000_128`;
-  const headers = {
-    'xi-api-key': ELEVEN_KEY,
-    'Content-Type': 'application/json',
-    Accept: 'audio/ogg',
-  };
-
-  console.log('TTS:', voiceId, MODEL_ID, clone ? (clone.builtin ? clone.gender : 'klon') : gender.id, charOpt.id, speedOpt.id, 'belgi:', spokenText.length);
-
-  const payload = { text: spokenText, model_id: MODEL_ID };
-  payload.voice_settings = isV4
-    ? { stability: charOpt.stability, similarity_boost: charOpt.similarity }
-    : { speed: speedOpt.speed, stability: charOpt.stability, similarity_boost: charOpt.similarity, style: 0.35 };
-  if (LANGUAGE_CODE) payload.language_code = LANGUAGE_CODE;
-
-  // Model qabul qilmagan maydonni olib tashlab, qayta urinamiz
-  for (let attempt = 0; attempt < 5; attempt++) {
-    const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(payload) });
-    if (res.ok) return Buffer.from(await res.arrayBuffer());
-    const err = await res.text().catch(() => '');
-    let dropped = false;
-    const vs = payload.voice_settings;
-    if (res.status === 400) {
-      if (payload.language_code && /language_code/i.test(err)) { delete payload.language_code; dropped = true; }
-      if (vs && 'speed' in vs && /speed/i.test(err)) { delete vs.speed; dropped = true; }
-      if (vs && 'stability' in vs && /stability/i.test(err)) { delete vs.stability; dropped = true; }
-      if (vs && 'similarity_boost' in vs && /similarity/i.test(err)) { delete vs.similarity_boost; dropped = true; }
-      if (vs && 'style' in vs && /style/i.test(err)) { delete vs.style; dropped = true; }
-      if (!dropped && vs && Object.keys(vs).length) { delete payload.voice_settings; dropped = true; }
-    }
-    if (!dropped) throw new Error(`ElevenLabs ${res.status}: ${err.slice(0, 200)}`);
-  }
-  throw new Error('ElevenLabs: so\'rov qabul qilinmadi');
-}
-
 async function textToSpeech(text, chatId, voiceOverride, settingsOverride, onProgress = null) {
   if (!uzTtsReady()) throw Object.assign(new Error('TTS tizimi o\'chirilgan'), { code: 'tts_off' });
   const baseSettings = chatId ? getSettings(chatId) : normalizeSettings({});
@@ -1098,7 +933,7 @@ async function textToSpeech(text, chatId, voiceOverride, settingsOverride, onPro
   return await uzTtsWavToOgg(wav, speedOpt.speed);
 }
 
-// ---------- Ovoz klonlash (ElevenLabs Instant Voice Cloning) ----------
+// ---------- Ovoz klonlash: namuna saqlanadi, TTS shu namunadan ovozni tiklaydi ----------
 const CLONE_SAMPLE_TEXT =
   "Assalomu alaykum. Bu mening ovozim. Bugun havo juda yaxshi, kayfiyatim a'lo. " +
   "Men bu matnni bot orqali ovozimni klonlash uchun o'qiyapman. O'zbek tili juda boy va go'zal til. " +
@@ -1126,52 +961,6 @@ function cleanVoiceName(raw) {
     .trim()
     .slice(0, 30)
     .trim();
-}
-
-async function elevenAddVoice(buf, mime, name) {
-  if (!ELEVEN_KEY) throw new Error('ELEVENLABS_API_KEY yo\'q');
-  const fd = new FormData();
-  fd.append('name', name);
-  fd.append('files', new Blob([buf], { type: mime || 'audio/ogg' }), 'sample.ogg');
-  const res = await fetch('https://api.elevenlabs.io/v1/voices/add', {
-    method: 'POST',
-    headers: { 'xi-api-key': ELEVEN_KEY },
-    body: fd,
-  });
-  if (!res.ok) {
-    const txt = await res.text().catch(() => '');
-    const e = new Error(txt.slice(0, 300));
-    e.status = res.status;
-    throw e;
-  }
-  const j = await res.json();
-  if (!j || !j.voice_id) throw new Error('voice_id qaytmadi');
-  return j.voice_id;
-}
-
-async function elevenDeleteVoice(voiceId) {
-  if (!ELEVEN_KEY || !voiceId) return;
-  try {
-    await fetch(`https://api.elevenlabs.io/v1/voices/${encodeURIComponent(voiceId)}`, {
-      method: 'DELETE',
-      headers: { 'xi-api-key': ELEVEN_KEY },
-    });
-  } catch { /* muhim emas */ }
-}
-
-function cloneErrorText(e) {
-  const s = String((e && e.message) || '');
-  const st = e && e.status;
-  if (st === 401 || st === 403 || /permission|unauthorized/i.test(s)) {
-    return "Ovoz klonlash ruxsati yo'q. ElevenLabs API kalitida ovoz yozish ruxsati bo'lsin.";
-  }
-  if (/voice_limit|limit reached|maximum.*voices|too many voices/i.test(s)) {
-    return "Ovoz joylari tugagan. Keyinroq qayta urinib ko'ring.";
-  }
-  if (st === 402 || /subscription|plan|upgrade|payment|quota|credits/i.test(s)) {
-    return "ElevenLabs tarifida ovoz klonlash yo'q. Starter tarif kerak.";
-  }
-  return "Ovozni klonlab bo'lmadi. Qayta urinib ko'ring.";
 }
 
 function clonePreviewKeyboard() {
@@ -1298,7 +1087,7 @@ async function handleCloneMedia(msg, chatId) {
     mode.set(chatId, 'main');
     if (wait) {
       await bot
-        .editMessageText(`❌ ${cloneErrorText(e)}`, { chat_id: chatId, message_id: wait.message_id })
+        .editMessageText('❌ Ovozni saqlab bo\'lmadi. Qayta urinib ko\'ring.', { chat_id: chatId, message_id: wait.message_id })
         .catch(() => {});
     }
     await bot.sendMessage(chatId, 'Bosh menyu. Tugmalardan birini tanlang:', mainKeyboardFor(chatId)).catch(() => {});
