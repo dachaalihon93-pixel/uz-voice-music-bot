@@ -483,6 +483,170 @@ async function coverConvert(uid, buf, voice, choice, onProgress = null) {
   return await convertCoverFull(buf, voice.id, choice !== 1, onProgress);
 }
 
+// ---------- O'zbekcha TTS: Chatterbox modeli GitHub Actions pool orqali ----------
+// Render 512 MB da model sig'magani uchun sintez GitHub Actions runnerida bajariladi.
+// Yoqish: UZTTS_ENABLE=1 muhit o'zgaruvchisi.
+const UZTTS_ENABLED = /^(1|true|yes)$/i.test(process.env.UZTTS_ENABLE || '');
+const UZTTS_GH_WORKFLOW = process.env.UZTTS_GH_WORKFLOW || 'uztts.yml';
+const UZTTS_JOB_TIMEOUT_MS = Math.max(60000, Number(process.env.UZTTS_TIMEOUT_SEC) || 900) * 1000;
+const UZTTS_POOL_FRESH_MS = 8000;
+const UZTTS_POOL_KEY = randomBytes(18).toString('hex');
+const uzTtsJobs = new Map(); // jobId -> { id, text, refBuf, refName, status, progress, ... }
+const uzTtsQueue = []; // kutayotgan ish id lari
+let uzTtsPoolSeen = 0;
+let uzTtsPoolDispatchAt = 0;
+
+function uzTtsReady() {
+  return UZTTS_ENABLED;
+}
+
+async function uzTtsDispatchPool() {
+  if (!GH_DATA_TOKEN) throw new Error('GH_DATA_TOKEN yo\'q');
+  const res = await fetch(`https://api.github.com/repos/${SEEDVC_GH_REPO}/actions/workflows/${UZTTS_GH_WORKFLOW}/dispatches`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${GH_DATA_TOKEN}`,
+      Accept: 'application/vnd.github+json',
+      'Content-Type': 'application/json',
+      'User-Agent': 'uz-voice-bot',
+    },
+    body: JSON.stringify({ ref: 'main', inputs: { mode: 'pool', base_url: SEEDVC_PUBLIC_URL, pool_key: UZTTS_POOL_KEY } }),
+  });
+  if (!res.ok && res.status !== 204) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(`Actions ${res.status}: ${txt.slice(0, 120)}`);
+  }
+}
+
+async function uzTtsEnsurePool() {
+  if (uzTtsPoolSeen > Date.now() - UZTTS_POOL_FRESH_MS) return;
+  if (Date.now() - uzTtsPoolDispatchAt < 30000) return;
+  uzTtsPoolDispatchAt = Date.now();
+  try {
+    await uzTtsDispatchPool();
+    console.log('TTS pool ishga tushirildi');
+  } catch (e) {
+    console.error('TTS pool dispatch xato:', e.message);
+  }
+}
+
+function uzTtsRunJob({ text, refBuf, refName, onProgress }) {
+  return new Promise((resolve, reject) => {
+    const id = randomBytes(10).toString('hex');
+    const job = { id, text, refBuf, refName: refName || 'ref.ogg', status: 'queued', progress: 0, created: Date.now(), onProgress: onProgress || null };
+    job.timer = setTimeout(() => {
+      if (job.status === 'queued' || job.status === 'processing') {
+        uzTtsJobs.delete(id);
+        const i = uzTtsQueue.indexOf(id);
+        if (i >= 0) uzTtsQueue.splice(i, 1);
+        reject(Object.assign(new Error('TTS vaqt tugadi'), { code: 'tts_timeout' }));
+      }
+    }, UZTTS_JOB_TIMEOUT_MS);
+    uzTtsJobs.set(id, job);
+    uzTtsQueue.push(id);
+    uzTtsEnsurePool();
+  });
+}
+
+async function uzTtsPoolHandleHttp(req, res, p) {
+  const key = String(req.headers['x-uztts-key'] || '');
+  if (!UZTTS_ENABLED) { webJson(res, 404, { ok: false, error: 'off' }); return; }
+  if (!key || key !== UZTTS_POOL_KEY) { webJson(res, 403, { ok: false, error: 'key' }); return; }
+  if (p === '/uztts/pool/poll' && req.method === 'POST') {
+    uzTtsPoolSeen = Date.now();
+    await webJsonBody(req, 1024).catch(() => null);
+    while (uzTtsQueue.length) {
+      const id = uzTtsQueue.shift();
+      const job = uzTtsJobs.get(id);
+      if (!job || job.status !== 'queued') continue;
+      job.status = 'processing';
+      return webJson(res, 200, {
+        ok: true,
+        job: { id: job.id, text: job.text, ref: job.refBuf.toString('base64'), refName: job.refName },
+      });
+    }
+    return webJson(res, 200, { ok: true, job: null });
+  }
+  if (p === '/uztts/pool/progress' && req.method === 'POST') {
+    const body = await webJsonBody(req, 4096).catch(() => ({}));
+    const job = uzTtsJobs.get(String(body.id || ''));
+    if (job && Number.isFinite(Number(body.pct))) {
+      job.progress = Math.max(job.progress, Math.min(0.66, (Number(body.pct) / 100) * 0.66));
+      if (job.onProgress) { try { job.onProgress(job.progress); } catch { /* muhim emas */ } }
+    }
+    return webJson(res, 200, { ok: true });
+  }
+  if (p === '/uztts/pool/result' && req.method === 'POST') {
+    const body = await webJsonBody(req, 40 * 1024 * 1024).catch(() => null);
+    if (!body) return webJson(res, 400, { ok: false, error: 'bad' });
+    const job = uzTtsJobs.get(String(body.id || ''));
+    if (!job) return webJson(res, 200, { ok: true, stale: true });
+    uzTtsJobs.delete(job.id);
+    clearTimeout(job.timer);
+    if (body.ok && body.wav) {
+      if (job.onProgress) { try { job.onProgress(0.68); } catch { /* muhim emas */ } }
+      job.resolve(Buffer.from(String(body.wav), 'base64'));
+    } else {
+      job.reject(Object.assign(new Error(String(body.error || 'tts xato').slice(0, 200)), { code: 'tts' }));
+    }
+    return webJson(res, 200, { ok: true });
+  }
+  if (p === '/uztts/pool/bye' && req.method === 'POST') {
+    uzTtsPoolSeen = 0;
+    return webJson(res, 200, { ok: true });
+  }
+  webJson(res, 404, { ok: false, error: 'not_found' });
+}
+
+function uzTtsBuiltinRef(gender) {
+  const f = gender === 'female' ? 'female_ref.wav' : 'male_ref.wav';
+  return { buf: fs.readFileSync(path.join(__dirname, 'assets', 'uztts', f)), name: f };
+}
+
+// Qaysi ovoz bilan o'qiladi: tanlangan klon, buyurtma ovoz yoki jins bo'yicha tayyor namuna
+async function uzTtsVoiceRef(uid, voiceOverride) {
+  const sampleOf = async (v) => {
+    if (!v) return null;
+    const p = await voiceSampleGet(uid, v).catch(() => null);
+    if (!p) return null;
+    return { buf: fs.readFileSync(p), name: /\.wav$/i.test(p) ? 'namuna.wav' : 'namuna.ogg' };
+  };
+  const genderRef = (g) => uzTtsBuiltinRef(g === 'female' ? 'female' : 'male');
+  if (voiceOverride) {
+    const g = GENDERS.find((x) => x.voiceId === voiceOverride || x.id === voiceOverride);
+    if (g) return genderRef(g.id);
+    const v = uid ? userVoices(uid).find((x) => x.id === voiceOverride) : null;
+    const ref = await sampleOf(v);
+    if (ref) return ref;
+    return genderRef(uid ? getSettings(uid).gender : 'male');
+  }
+  const clone = uid ? selectedClone(uid) : null;
+  if (clone && !clone.builtin) {
+    const ref = await sampleOf(clone);
+    if (ref) return ref;
+    return genderRef(getSettings(uid).gender);
+  }
+  if (clone && clone.builtin) return genderRef(clone.gender);
+  return genderRef(uid ? getSettings(uid).gender : 'male');
+}
+
+// WAV (24 kHz, mono) -> Telegram voice uchun OGG/Opus
+async function uzTtsWavToOgg(wavBuf, speed = 1) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'uztts-'));
+  try {
+    const src = path.join(dir, 'in.wav');
+    const dst = path.join(dir, 'ovoz.ogg');
+    fs.writeFileSync(src, wavBuf);
+    const args = ['-y', '-hide_banner', '-loglevel', 'error', '-i', src];
+    if (Math.abs(speed - 1) > 0.01) args.push('-af', `atempo=${speed.toFixed(2)}`);
+    args.push('-vn', '-ac', '1', '-ar', '48000', '-c:a', 'libopus', '-b:a', '64k', '-vbr', 'on', '-application', 'voip', dst);
+    await ffRun(args, 120000);
+    return fs.readFileSync(dst);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 // Hisob raqami va pul tushirish
 const BTN_DEPOSIT = '💰 Pul tushirish';
 const DEPOSIT_AMOUNTS = [5000, 10000, 15000, 20000];
@@ -919,13 +1083,19 @@ async function elevenTTS(text, userSettings, chatId, voiceOverride) {
   throw new Error('ElevenLabs: so\'rov qabul qilinmadi');
 }
 
-async function textToSpeech(text, chatId, voiceOverride, settingsOverride) {
-  const userSettings = { ...getSettings(chatId), ...(settingsOverride || {}) };
-  if (AZURE_KEY && AZURE_REGION) {
-    const plain = normalizeApostrophes(text).replace(TTS_TAG_RE, ' ').replace(/\s+/g, ' ').trim();
-    return azureTTS(plain || text);
-  }
-  return elevenTTS(text, userSettings, chatId, voiceOverride);
+async function textToSpeech(text, chatId, voiceOverride, settingsOverride, onProgress = null) {
+  if (!uzTtsReady()) throw Object.assign(new Error('TTS tizimi o\'chirilgan'), { code: 'tts_off' });
+  const baseSettings = chatId ? getSettings(chatId) : normalizeSettings({});
+  const userSettings = { ...baseSettings, ...(settingsOverride || {}) };
+  const speedOpt = SPEEDS.find((s) => s.id === userSettings.speed) || SPEEDS[1];
+  const spoken = replaceTtsKeys(text);
+  if (!String(spoken || '').replace(/\[[^\]]*\]/g, ' ').trim()) throw Object.assign(new Error('empty'), { code: 'empty' });
+  const ref = await uzTtsVoiceRef(chatId, voiceOverride);
+  if (onProgress) { try { onProgress(0.02); } catch { /* muhim emas */ } }
+  await uzTtsEnsurePool();
+  const wav = await uzTtsRunJob({ text: spoken, refBuf: ref.buf, refName: ref.name, onProgress });
+  if (onProgress) { try { onProgress(0.72); } catch { /* muhim emas */ } }
+  return await uzTtsWavToOgg(wav, speedOpt.speed);
 }
 
 // ---------- Ovoz klonlash (ElevenLabs Instant Voice Cloning) ----------
@@ -1023,7 +1193,7 @@ function voicesKeyboard(chatId) {
 }
 
 async function startCloneFlow(chatId) {
-  if (!ELEVEN_KEY) {
+  if (!uzTtsReady()) {
     mode.set(chatId, 'main');
     await bot.sendMessage(chatId, 'Ovoz klonlash hozircha mavjud emas.', mainKeyboardFor(chatId));
     return;
@@ -1040,7 +1210,10 @@ async function startCloneFlow(chatId) {
   const old = pendingClone.get(chatId);
   if (old) {
     pendingClone.delete(chatId);
-    elevenDeleteVoice(old.voiceId).catch(() => {});
+    if (old.sample) {
+      voiceSampleDeleteLocal(old.sample);
+      voiceSampleDeleteCloud(old.sample).catch(() => {});
+    }
   }
   mode.set(chatId, 'clone_sample');
   ttsAt.delete(chatId);
@@ -1099,8 +1272,9 @@ async function handleCloneMedia(msg, chatId) {
   const wait = await bot.sendMessage(chatId, '⏳ Ovozingiz klonlanmoqda...').catch(() => null);
   try {
     const buf = await downloadTelegramFile(bot, a.file_id);
-    const voiceId = await elevenAddVoice(buf, a.mime_type || 'audio/ogg', `user-${chatId}-${Date.now()}`);
-    // Asl ovoz namunasini saqlaymiz: Seed-VC cover shu namunadan foydalanadi
+    // Ovoz klonlash endi mahalliy: namuna saqlanadi, TTS shu namunadan ovozni tiklaydi
+    const voiceId = `uz${Date.now().toString(36)}${randomBytes(3).toString('hex')}`;
+    // Asl ovoz namunasini saqlaymiz: TTS va Seed-VC cover shu namunadan foydalanadi
     let sampleRel = null;
     try {
       sampleRel = voiceSampleRel(chatId, voiceId);
@@ -6988,7 +7162,7 @@ async function handleAdminCallback(chatId, data, msg, answer) {
       await answer({ text: '⏳ Ovoz tayyorlanmoqda...' });
       try {
         const st = normalizeSettings(item.s || {});
-        const audio = await elevenTTS(item.text, st);
+        const audio = await textToSpeech(item.text, null, null, st);
         const u = users.get(uid);
         await bot.sendMessage(
           chatId,
@@ -7494,7 +7668,13 @@ async function handleReceiptMedia(msg, chatId) {
 async function generateAndSendTts(chatId, raw, over) {
   const wait = await bot.sendMessage(chatId, '⏳ Ovoz tayyorlanmoqda...');
   try {
-    const audio = await textToSpeech(raw, chatId);
+    let lastWaitEdit = 0;
+    const audio = await textToSpeech(raw, chatId, null, null, (frac) => {
+      const now = Date.now();
+      if (now - lastWaitEdit < 7000) return;
+      lastWaitEdit = now;
+      bot.editMessageText(`⏳ Ovoz tayyorlanmoqda... ${Math.round(Math.min(1, frac) * 100)}%`, { chat_id: chatId, message_id: wait.message_id }).catch(() => {});
+    });
     const stNow = getSettings(chatId);
     addHistory(chatId, {
       t: Date.now(),
@@ -7949,7 +8129,10 @@ bot.on('message', async (msg) => {
     const p = pendingClone.get(chatId);
     if (raw === BTN_PDF_CANCEL || raw === BTN_BACK) {
       pendingClone.delete(chatId);
-      if (p) elevenDeleteVoice(p.voiceId).catch(() => {});
+      if (p && p.sample) {
+        voiceSampleDeleteLocal(p.sample);
+        voiceSampleDeleteCloud(p.sample).catch(() => {});
+      }
       mode.set(chatId, 'menu');
       await bot.sendMessage(chatId, 'Ovoz klonlash bekor qilindi.\n\n⚙️ Ovoz sozlamalari', settingsKeyboardFor(chatId));
       return;
@@ -8002,7 +8185,6 @@ bot.on('message', async (msg) => {
         if (cloneSel.get(chatId) === v.id) cloneSel.delete(chatId);
         clonedVoices.set(chatId, list);
         saveData();
-        await elevenDeleteVoice(v.id);
         if (v.sample) {
           voiceSampleDeleteLocal(v.sample);
           voiceSampleDeleteCloud(v.sample).catch(() => {});
@@ -9436,7 +9618,9 @@ async function webRunTtsJob(job, uid, p) {
   try {
     job.status = 'processing';
     webJobUpdate(job, 8, 'generate');
-    const audio = await textToSpeech(p.text, uid, p.voiceOverride, { speed: p.speed, character: p.character });
+    const audio = await textToSpeech(p.text, uid, p.voiceOverride, { speed: p.speed, character: p.character }, (frac) => {
+      webJobUpdate(job, 8 + Math.round(Math.min(1, frac) * 50), 'generate');
+    });
     webJobUpdate(job, 62, 'convert');
     // Telegram WebView'da ogg ba'zi qurilmalarda ijrolanmaydi: barcha qurilmada ishlashi uchun MP3 ga aylantiramiz
     let outBuf = audio;
@@ -10652,6 +10836,10 @@ async function webHandleRequest(req, res) {
   try {
     if (p.startsWith('/seedvc/job/')) {
       await seedvcGhHandleHttp(req, res, p);
+      return;
+    }
+    if (p.startsWith('/uztts/pool/')) {
+      await uzTtsPoolHandleHttp(req, res, p);
       return;
     }
     if (p.startsWith('/api/app/')) {

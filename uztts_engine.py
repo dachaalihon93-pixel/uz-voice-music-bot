@@ -2,8 +2,8 @@
 # -*- coding: utf-8 -*-
 """O'zbekcha TTS dvigateli: Chatterbox TTS (o'zbekcha LoRA fine-tune).
 
-Model: Abduqayum/uzbek-tts-natural-speech-chatterbox (MIT, o'zbek lotin yozuvi)
-Asos:  ResembleAI/chatterbox (MIT, s3gen/ve/conds)
+Model: UAzimov/Uzbek-tts-chatterbox (MIT, 111 soat ko'p ovozli o'zbek nutqi, LoRA)
+Asos:  ResembleAI/chatterbox (MIT)
 Ovoz klonlash: har qanday o'zbekcha namuna (wav) asosida zero-shot klonlash.
 
 Bu fayl ham servis (uztts_pool.py), ham selftest rejimida ishlatiladi.
@@ -21,16 +21,16 @@ BASE_DIR = os.path.join(CACHE, 'pretrained_models')
 UZ_DIR = os.path.join(CACHE, 'uzbek')
 
 TOOLKIT_REPO = 'https://github.com/gokhaneraslan/chatterbox-finetuning.git'
-UZ_REPO = 'https://huggingface.co/Abduqayum/uzbek-tts-natural-speech-chatterbox/resolve/main/'
+UZ_REPO = 'https://huggingface.co/UAzimov/Uzbek-tts-chatterbox/resolve/main/'
 CB_REPO = 'https://huggingface.co/ResembleAI/chatterbox/resolve/main/'
 
 FILES = {
     os.path.join(BASE_DIR, 've.safetensors'): CB_REPO + 've.safetensors',
     os.path.join(BASE_DIR, 's3gen.safetensors'): CB_REPO + 's3gen.safetensors',
+    os.path.join(BASE_DIR, 't3_cfg.safetensors'): CB_REPO + 't3_cfg.safetensors',
     os.path.join(BASE_DIR, 'conds.pt'): CB_REPO + 'conds.pt',
-    os.path.join(UZ_DIR, 't3_finetuned_merged.safetensors'): UZ_REPO + 't3_finetuned_merged.safetensors',
-    os.path.join(UZ_DIR, 'tokenizer.json'): UZ_REPO + 'tokenizer.json',
-    os.path.join(UZ_DIR, 'reference_voice.wav'): UZ_REPO + 'reference_voice.wav',
+    os.path.join(BASE_DIR, 'tokenizer.json'): CB_REPO + 'grapheme_mtl_merged_expanded_v1.json',
+    os.path.join(UZ_DIR, 'adapter_model.safetensors'): UZ_REPO + 'adapter_model.safetensors',
 }
 NEW_VOCAB_SIZE = 2454
 
@@ -88,12 +88,14 @@ def get_engine():
         sys.path.insert(0, TOOLKIT_DIR)
     import torch
     from safetensors.torch import load_file
+    from peft import LoraConfig, get_peft_model
     from src.chatterbox_.tts import ChatterboxTTS, Conditionals
     from src.chatterbox_.models.t3.t3 import T3
     from src.chatterbox_.models.t3.modules.t3_config import T3Config
     from src.chatterbox_.models.s3gen import S3Gen
     from src.chatterbox_.models.voice_encoder import VoiceEncoder
     from src.chatterbox_.models.tokenizers import EnTokenizer
+    from src.model import resize_and_load_t3_weights
 
     torch.set_num_threads(int(os.environ.get('UZTTS_THREADS') or max(1, (os.cpu_count() or 2))))
     t0 = time.time()
@@ -106,18 +108,28 @@ def get_engine():
     s3gen.load_state_dict(load_file(os.path.join(BASE_DIR, 's3gen.safetensors')), strict=False)
     s3gen.eval()
 
-    t3 = T3(hp=T3Config.multilingual())
-    state = load_file(os.path.join(UZ_DIR, 't3_finetuned_merged.safetensors'))
-    missing, _unexpected = t3.load_state_dict(state, strict=False)
+    base_state = load_file(os.path.join(BASE_DIR, 't3_cfg.safetensors'))
+    if 'model' in base_state:
+        base_state = base_state['model'][0]
+    t3 = resize_and_load_t3_weights(T3(hp=T3Config.multilingual()), base_state)
+    del base_state
+    peft_cfg = LoraConfig(
+        r=128, lora_alpha=256, lora_dropout=0.05, bias='none',
+        target_modules=['q_proj', 'k_proj', 'v_proj', 'o_proj', 'gate_proj', 'up_proj', 'down_proj', 'spkr_enc'],
+        modules_to_save=['text_emb', 'text_head'],
+    )
+    t3 = get_peft_model(t3, peft_cfg)
+    adapter = load_file(os.path.join(UZ_DIR, 'adapter_model.safetensors'))
+    missing, _unexpected = t3.load_state_dict(adapter, strict=False)
     if missing:
-        raise RuntimeError(f'T3 weights missing keys: {missing[:5]}')
+        raise RuntimeError(f'Adapter missing keys: {missing[:5]}')
     t3.eval()
 
-    tokenizer = EnTokenizer(os.path.join(UZ_DIR, 'tokenizer.json'))
+    tokenizer = EnTokenizer(os.path.join(BASE_DIR, 'tokenizer.json'))
     conds_path = os.path.join(BASE_DIR, 'conds.pt')
     conds = Conditionals.load(conds_path, map_location='cpu') if os.path.exists(conds_path) else None
     _engine = ChatterboxTTS(t3, s3gen, ve, tokenizer, 'cpu', conds=conds)
-    log(f'Model tayyor ({time.time() - t0:.1f}s)')
+    log(f'Model tayyor ({time.time() - t0:.1f}s, {os.cpu_count()} CPU)')
     return _engine
 
 
@@ -255,6 +267,8 @@ def selftest(outdir):
     results = []
     ref_train = os.path.join(UZ_DIR, 'reference_voice.wav')
     ref_clone = os.environ.get('UZTTS_CLONE_REF') or ''
+    if not os.path.exists(ref_train):
+        ref_train = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'assets', 'uztts', 'male_ref.wav')
     cases = [(f'fixed_{i + 1}', ref_train, t) for i, t in enumerate(TEST_TEXTS[:3])]
     cases.append(('fixed_numbers', ref_train, TEST_TEXTS[3]))
     cases.append(('fixed_punct', ref_train, TEST_TEXTS[4]))
