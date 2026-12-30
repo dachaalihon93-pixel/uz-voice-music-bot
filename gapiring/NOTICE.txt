@@ -1,0 +1,7 @@
+gapiring/runtime — Gapiring v2 runtime
+======================================
+Source: https://huggingface.co/islomov/gapi-uz-gapiring-v2 (runtime/ folder)
+Code licence: MIT (© Gapi / islomov; built on Kyutai Pocket TTS).
+Model files (downloaded to the cache, not stored here): Gapiring v2 by Gapi,
+an adaptation of Kyutai Pocket TTS — CC BY 4.0.
+Terms: free for any use, commercial use included.

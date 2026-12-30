@@ -42,6 +42,12 @@ jobs:
             .uztts-cache/uzbek
           key: uztts-models-v2
 
+      - name: Cache Gapiring model
+        uses: actions/cache@v4
+        with:
+          path: .uztts-cache/gapiring
+          key: uztts-gap-v1
+
       - name: Cache venv and pip
         uses: actions/cache@v4
         with:
@@ -74,6 +80,10 @@ jobs:
             .uztts-cache/venv/bin/pip install "setuptools<81"
           fi
           echo "PY=.uztts-cache/venv/bin/python" >> $GITHUB_ENV
+
+      - name: Install Gapiring deps
+        run: |
+          .uztts-cache/venv/bin/python -c "import onnxruntime, tokenizers" 2>/dev/null || .uztts-cache/venv/bin/pip install -q "onnxruntime>=1.23" "tokenizers==0.21.4"
 
       - name: Run test
         if: ${{ inputs.mode == 'test' }}

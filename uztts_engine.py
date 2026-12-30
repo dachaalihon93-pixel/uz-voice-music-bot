@@ -190,6 +190,42 @@ def _set_seed(seed):
     torch.manual_seed(seed)
 
 
+def prepare_ref_wav(ref_wav, target_rms=0.1, max_sec=10.0):
+    """Namuna ovozni tayyorlaydi: bosh/oxiridagi sukunat olib tashlanadi, balandlik -20 dBFS ga keltiriladi."""
+    import numpy as np
+    import soundfile as sf
+    x, sr = sf.read(ref_wav, dtype='float32', always_2d=True)
+    x = x.mean(axis=1)
+    if sr != 24000:
+        import librosa
+        x = librosa.resample(x, orig_sr=sr, target_sr=24000).astype(np.float32)
+        sr = 24000
+    x = x[: int(max_sec * sr)]
+    win = int(0.02 * sr)
+    n = len(x) // win
+    if n > 2:
+        e = np.sqrt((x[: n * win].reshape(n, win) ** 2).mean(axis=1))
+        thr = max(0.004, float(e.max()) * 0.04)
+        idx = np.where(e > thr)[0]
+        if len(idx):
+            a = max(0, int(idx[0]) - 2) * win
+            b = min(len(x), (int(idx[-1]) + 3) * win)
+            x = x[a:b]
+    x = x - x.mean()
+    rms = float(np.sqrt((x ** 2).mean())) if x.size else 0.0
+    peak = float(np.max(np.abs(x))) if x.size else 0.0
+    if rms > 1e-5:
+        gain = min(target_rms / rms, 0.89 / peak if peak > 0 else 1e9)
+        x = x * gain
+    out_dir = os.path.join(CACHE, 'refnorm')
+    os.makedirs(out_dir, exist_ok=True)
+    h = hashlib.sha1((os.path.abspath(ref_wav) + f'|{os.path.getmtime(ref_wav)}').encode()).hexdigest()[:20]
+    out = os.path.join(out_dir, h + '.wav')
+    if not os.path.exists(out):
+        sf.write(out, x.astype(np.float32), sr)
+    return out
+
+
 def synthesize(text, ref_wav, exaggeration=0.5, cfg_weight=0.5, repetition_penalty=2.0,
                temperature=0.8, seed=42, progress=None):
     """Matnni ref_wav ovozida o'giradi. Qaytadi: (float32 numpy array, sample_rate)."""
@@ -200,9 +236,10 @@ def synthesize(text, ref_wav, exaggeration=0.5, cfg_weight=0.5, repetition_penal
     if not norm:
         raise ValueError('empty_text')
     chunks = split_sentences(norm)
-    ref_key = hashlib.sha1((os.path.abspath(ref_wav) + f'|{os.path.getmtime(ref_wav)}|{exaggeration}').encode()).hexdigest()
+    ref_prep = prepare_ref_wav(ref_wav)
+    ref_key = hashlib.sha1((ref_prep + f'|{os.path.getmtime(ref_prep)}|{exaggeration}').encode()).hexdigest()
     if ref_key not in _cond_cache:
-        engine.prepare_conditionals(ref_wav, exaggeration=exaggeration)
+        engine.prepare_conditionals(ref_prep, exaggeration=exaggeration)
         _cond_cache.clear()
         _cond_cache[ref_key] = True
     sr = engine.sr
@@ -275,6 +312,15 @@ def selftest(outdir):
         el = time.time() - t1
         log(f'{name}: {dur:.2f}s audio, {el:.1f}s ishlash, RTF={el / max(dur, 0.01):.1f}')
         results.append({'name': name, 'text': text, 'audio_sec': round(dur, 2), 'elapsed_sec': round(el, 1)})
+    try:
+        import uztts_gap
+        for g in ('female', 'male'):
+            t1 = time.time()
+            audio, sr = uztts_gap.synthesize(TEST_TEXTS[1], g)
+            write_wav(os.path.join(outdir, f'gap_{g}.wav'), audio, sr)
+            log(f'gap_{g}: {len(audio) / sr:.2f}s audio, {time.time() - t1:.1f}s ishlash')
+    except Exception as e:
+        log('gap selftest xato:', repr(e))
     with open(os.path.join(outdir, 'results.json'), 'w') as f:
         json.dump(results, f, ensure_ascii=False, indent=1)
 

@@ -524,10 +524,10 @@ async function uzTtsEnsurePool() {
   }
 }
 
-function uzTtsRunJob({ text, refBuf, refName, onProgress }) {
+function uzTtsRunJob({ text, refBuf, refName, builtin, onProgress }) {
   return new Promise((resolve, reject) => {
     const id = randomBytes(10).toString('hex');
-    const job = { id, text, refBuf, refName: refName || 'ref.ogg', status: 'queued', progress: 0, created: Date.now(), onProgress: onProgress || null, resolve, reject };
+    const job = { id, text, refBuf: refBuf || null, refName: refName || 'ref.ogg', builtin: builtin || null, status: 'queued', progress: 0, created: Date.now(), onProgress: onProgress || null, resolve, reject };
     job.timer = setTimeout(() => {
       if (job.status === 'queued' || job.status === 'processing') {
         uzTtsJobs.delete(id);
@@ -556,7 +556,9 @@ async function uzTtsPoolHandleHttp(req, res, p) {
       job.status = 'processing';
       return webJson(res, 200, {
         ok: true,
-        job: { id: job.id, text: job.text, ref: job.refBuf.toString('base64'), refName: job.refName },
+        job: job.builtin
+          ? { id: job.id, text: job.text, builtin: job.builtin, refName: job.refName }
+          : { id: job.id, text: job.text, ref: job.refBuf.toString('base64'), refName: job.refName },
       });
     }
     return webJson(res, 200, { ok: true, job: null });
@@ -593,8 +595,8 @@ async function uzTtsPoolHandleHttp(req, res, p) {
 }
 
 function uzTtsBuiltinRef(gender) {
-  const f = gender === 'female' ? 'female_ref.wav' : 'male_ref.wav';
-  return { buf: fs.readFileSync(path.join(__dirname, 'assets', 'uztts', f)), name: f };
+  // Tayyor ovozlar (erkak/ayol) Gapiring v2 modelida o'qiladi: namuna yuborilmaydi
+  return { builtin: gender === 'female' ? 'female' : 'male', name: gender === 'female' ? 'female' : 'male' };
 }
 
 // Qaysi ovoz bilan o'qiladi: tanlangan klon, buyurtma ovoz yoki jins bo'yicha tayyor namuna
@@ -632,7 +634,11 @@ async function uzTtsWavToOgg(wavBuf, speed = 1) {
     const dst = path.join(dir, 'ovoz.ogg');
     fs.writeFileSync(src, wavBuf);
     const args = ['-y', '-hide_banner', '-loglevel', 'error', '-i', src];
-    if (Math.abs(speed - 1) > 0.01) args.push('-af', `atempo=${speed.toFixed(2)}`);
+    const filters = [];
+    if (Math.abs(speed - 1) > 0.01) filters.push(`atempo=${speed.toFixed(2)}`);
+    // Balandlikni bir xil darajaga keltiramiz (-16 LUFS) — past/"shivirlab" eshitilmasin
+    filters.push('highpass=f=70', 'loudnorm=I=-16:TP=-1.5:LRA=11');
+    args.push('-af', filters.join(','));
     args.push('-vn', '-ac', '1', '-ar', '48000', '-c:a', 'libopus', '-b:a', '64k', '-vbr', 'on', '-application', 'voip', dst);
     await ffRun(args, 120000);
     return fs.readFileSync(dst);
@@ -928,7 +934,7 @@ async function textToSpeech(text, chatId, voiceOverride, settingsOverride, onPro
   const ref = await uzTtsVoiceRef(chatId, voiceOverride);
   if (onProgress) { try { onProgress(0.02); } catch { /* muhim emas */ } }
   await uzTtsEnsurePool();
-  const wav = await uzTtsRunJob({ text: spoken, refBuf: ref.buf, refName: ref.name, onProgress });
+  const wav = await uzTtsRunJob({ text: spoken, refBuf: ref.buf, refName: ref.name, builtin: ref.builtin, onProgress });
   if (onProgress) { try { onProgress(0.72); } catch { /* muhim emas */ } }
   return await uzTtsWavToOgg(wav, speedOpt.speed);
 }

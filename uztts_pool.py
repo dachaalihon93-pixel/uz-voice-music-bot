@@ -52,18 +52,20 @@ def main():
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import uztts_engine
 
+    import uztts_gap
+
     t0 = time.time()
     try:
-        uztts_engine.ensure_models()
-        uztts_engine.get_engine()
+        uztts_gap.get_gap()
     except Exception as e:
-        log('Model yuklanmadi:', repr(e))
+        log('Gapiring yuklanmadi:', repr(e))
         try:
             call('/uztts/pool/bye', {'error': str(e)[:200]}, 30)
         except Exception:
             pass
         return 1
-    log(f'Model tayyor ({time.time() - t0:.0f}s), navbat kutilmoqda...')
+    cb_ready = False
+    log(f'Gapiring tayyor ({time.time() - t0:.0f}s), navbat kutilmoqda...')
 
     last_work = time.time()
     while True:
@@ -94,14 +96,9 @@ def main():
         jid = job.get('id')
         work = tempfile.mkdtemp(prefix='uztts-')
         try:
-            log(f'Job {jid}: {len(job.get("text") or "")} belgi, ref={job.get("refName")}')
-            ref_raw = os.path.join(work, 'ref_src')
-            with open(ref_raw, 'wb') as f:
-                f.write(base64.b64decode(job.get('ref') or ''))
-            ref_wav = os.path.join(work, 'ref.wav')
-            to_ref_wav(ref_raw, ref_wav)
+            builtin = job.get('builtin')
+            log(f'Job {jid}: {len(job.get("text") or "")} belgi, ' + (f'tayyor ovoz={builtin}' if builtin else f'klon={job.get("refName")}'))
             text = job.get('text') or ''
-            exaggeration = float(job.get('exaggeration') or 0.5)
             t1 = time.time()
             last_prog = [0]
 
@@ -114,7 +111,21 @@ def main():
                     except Exception:
                         pass
 
-            audio, sr = uztts_engine.synthesize(text, ref_wav, exaggeration=exaggeration, progress=progress)
+            if builtin:
+                audio, sr = uztts_gap.synthesize(text, builtin, progress=progress)
+            else:
+                if not cb_ready:
+                    log('Chatterbox yuklanmoqda (klon uchun)...')
+                    uztts_engine.ensure_models()
+                    uztts_engine.get_engine()
+                    cb_ready = True
+                ref_raw = os.path.join(work, 'ref_src')
+                with open(ref_raw, 'wb') as f:
+                    f.write(base64.b64decode(job.get('ref') or ''))
+                ref_wav = os.path.join(work, 'ref.wav')
+                to_ref_wav(ref_raw, ref_wav)
+                exaggeration = float(job.get('exaggeration') or 0.5)
+                audio, sr = uztts_engine.synthesize(text, ref_wav, exaggeration=exaggeration, progress=progress)
             out_wav = os.path.join(work, 'out.wav')
             uztts_engine.write_wav(out_wav, audio, sr)
             with open(out_wav, 'rb') as f:
