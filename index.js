@@ -533,7 +533,7 @@ async function uzTtsEnsurePool() {
 function uzTtsRunJob({ text, refBuf, refName, onProgress }) {
   return new Promise((resolve, reject) => {
     const id = randomBytes(10).toString('hex');
-    const job = { id, text, refBuf, refName: refName || 'ref.ogg', status: 'queued', progress: 0, created: Date.now(), onProgress: onProgress || null };
+    const job = { id, text, refBuf, refName: refName || 'ref.ogg', status: 'queued', progress: 0, created: Date.now(), onProgress: onProgress || null, resolve, reject };
     job.timer = setTimeout(() => {
       if (job.status === 'queued' || job.status === 'processing') {
         uzTtsJobs.delete(id);

@@ -75,6 +75,13 @@ def main():
             break
         try:
             res = call('/uztts/pool/poll', {'ready': True}, 30)
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403, 404):
+                log(f'Bot kalitni qabul qilmadi ({e.code}), chiqamiz')
+                break
+            log('poll xato:', repr(e)[:120])
+            time.sleep(3)
+            continue
         except Exception as e:
             log('poll xato:', repr(e)[:120])
             time.sleep(3)
