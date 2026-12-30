@@ -31,6 +31,7 @@ FILES = {
     os.path.join(BASE_DIR, 'conds.pt'): CB_REPO + 'conds.pt',
     os.path.join(BASE_DIR, 'tokenizer.json'): CB_REPO + 'grapheme_mtl_merged_expanded_v1.json',
     os.path.join(UZ_DIR, 'adapter_model.safetensors'): UZ_REPO + 'adapter_model.safetensors',
+    os.path.join(UZ_DIR, 'adapter_config.json'): UZ_REPO + 'adapter_config.json',
 }
 NEW_VOCAB_SIZE = 2454
 
@@ -88,7 +89,7 @@ def get_engine():
         sys.path.insert(0, TOOLKIT_DIR)
     import torch
     from safetensors.torch import load_file
-    from peft import LoraConfig, get_peft_model
+    from peft import PeftModel
     from src.chatterbox_.tts import ChatterboxTTS, Conditionals
     from src.chatterbox_.models.t3.t3 import T3
     from src.chatterbox_.models.t3.modules.t3_config import T3Config
@@ -113,16 +114,7 @@ def get_engine():
         base_state = base_state['model'][0]
     t3 = resize_and_load_t3_weights(T3(hp=T3Config.multilingual()), base_state)
     del base_state
-    peft_cfg = LoraConfig(
-        r=128, lora_alpha=256, lora_dropout=0.05, bias='none',
-        target_modules=['q_proj', 'k_proj', 'v_proj', 'o_proj', 'gate_proj', 'up_proj', 'down_proj', 'spkr_enc'],
-        modules_to_save=['text_emb', 'text_head'],
-    )
-    t3 = get_peft_model(t3, peft_cfg)
-    adapter = load_file(os.path.join(UZ_DIR, 'adapter_model.safetensors'))
-    missing, _unexpected = t3.load_state_dict(adapter, strict=False)
-    if missing:
-        raise RuntimeError(f'Adapter missing keys: {missing[:5]}')
+    t3 = PeftModel.from_pretrained(t3, UZ_DIR, is_trainable=False)
     t3.eval()
 
     tokenizer = EnTokenizer(os.path.join(BASE_DIR, 'tokenizer.json'))
