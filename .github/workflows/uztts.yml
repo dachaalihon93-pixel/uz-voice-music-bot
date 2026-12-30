@@ -1,0 +1,85 @@
+name: Uzbek TTS
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'test yoki pool'
+        default: 'test'
+        type: choice
+        options: [test, pool]
+      base_url:
+        default: 'https://uz-voice-music-bot.onrender.com'
+        type: string
+      pool_key:
+        default: ''
+        type: string
+
+concurrency:
+  group: uztts-pool
+  cancel-in-progress: false
+
+jobs:
+  tts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      PYTHONUNBUFFERED: '1'
+      UZTTS_CACHE: ${{ github.workspace }}/.uztts-cache
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Cache models and pip
+        uses: actions/cache@v4
+        with:
+          path: |
+            .uztts-cache
+            ~/.cache/pip
+          key: uztts-v1-${{ hashFiles('uztts_engine.py') }}
+
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+
+      - name: Clone toolkit
+        run: |
+          mkdir -p .uztts-cache
+          if [ ! -d .uztts-cache/toolkit/src ]; then
+            git clone --depth 1 https://github.com/gokhaneraslan/chatterbox-finetuning.git .uztts-cache/toolkit
+          fi
+
+      - name: Install Python deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch==2.6.0 torchaudio==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+          grep -v -E '^(torch|torchaudio|torchvision)==' .uztts-cache/toolkit/requirements.txt > /tmp/req.txt
+          pip install -r /tmp/req.txt
+          pip install "setuptools<81"
+
+      - name: Run test
+        if: ${{ inputs.mode == 'test' }}
+        run: |
+          if [ -f sample_eleven_v4_uz.ogg ]; then
+            ffmpeg -y -hide_banner -loglevel error -i sample_eleven_v4_uz.ogg -ar 24000 -ac 1 /tmp/clone_ref.wav
+            export UZTTS_CLONE_REF=/tmp/clone_ref.wav
+          fi
+          python uztts_engine.py --selftest --outdir uztts-out
+          ls -la uztts-out
+
+      - name: Upload test audio
+        if: ${{ inputs.mode == 'test' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: uztts-test
+          path: uztts-out
+          retention-days: 7
+
+      - name: Run pool
+        if: ${{ inputs.mode == 'pool' }}
+        env:
+          BASE_URL: ${{ inputs.base_url }}
+          POOL_KEY: ${{ inputs.pool_key }}
+        run: python uztts_pool.py
