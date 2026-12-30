@@ -90,6 +90,7 @@ def get_engine():
     from safetensors.torch import load_file
     from src.chatterbox_.tts import ChatterboxTTS, Conditionals
     from src.chatterbox_.models.t3.t3 import T3
+    from src.chatterbox_.models.t3.modules.t3_config import T3Config
     from src.chatterbox_.models.s3gen import S3Gen
     from src.chatterbox_.models.voice_encoder import VoiceEncoder
     from src.chatterbox_.models.tokenizers import EnTokenizer
@@ -105,8 +106,7 @@ def get_engine():
     s3gen.load_state_dict(load_file(os.path.join(BASE_DIR, 's3gen.safetensors')), strict=False)
     s3gen.eval()
 
-    t3 = T3()
-    t3.hp.text_tokens_dict_size = NEW_VOCAB_SIZE
+    t3 = T3(hp=T3Config.multilingual())
     state = load_file(os.path.join(UZ_DIR, 't3_finetuned_merged.safetensors'))
     missing, _unexpected = t3.load_state_dict(state, strict=False)
     if missing:

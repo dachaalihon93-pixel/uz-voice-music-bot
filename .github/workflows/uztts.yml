@@ -39,7 +39,7 @@ jobs:
           path: |
             .uztts-cache
             ~/.cache/pip
-          key: uztts-v1-${{ hashFiles('uztts_engine.py') }}
+          key: uztts-models-v1
 
       - name: Install ffmpeg
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
