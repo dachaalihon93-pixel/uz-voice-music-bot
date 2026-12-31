@@ -489,6 +489,41 @@ const uzTtsJobs = new Map(); // jobId -> { id, text, refBuf, refName, status, pr
 const uzTtsQueue = []; // kutayotgan ish id lari
 let uzTtsPoolSeen = 0;
 let uzTtsPoolDispatchAt = 0;
+// Bir xil matn qayta so'ralsa, tayyor ovoz darhol qaytadi
+const uzTtsCache = new Map(); // kalit -> { b: Buffer, t: number }
+const UZTTS_CACHE_MAX = 120;
+const UZTTS_CACHE_BYTES = 80 * 1024 * 1024;
+let uzTtsCacheBytes = 0;
+
+function uzTtsCacheGet(key) {
+  const x = uzTtsCache.get(key);
+  if (!x) return null;
+  if (Date.now() - x.t > 12 * 3600 * 1000) {
+    uzTtsCache.delete(key);
+    uzTtsCacheBytes -= x.b.length;
+    return null;
+  }
+  uzTtsCache.delete(key);
+  uzTtsCache.set(key, x);
+  return x.b;
+}
+
+function uzTtsCacheSet(key, buf) {
+  if (!key || !buf || buf.length > 8 * 1024 * 1024) return;
+  const old = uzTtsCache.get(key);
+  if (old) {
+    uzTtsCache.delete(key);
+    uzTtsCacheBytes -= old.b.length;
+  }
+  uzTtsCache.set(key, { b: buf, t: Date.now() });
+  uzTtsCacheBytes += buf.length;
+  while (uzTtsCache.size > UZTTS_CACHE_MAX || uzTtsCacheBytes > UZTTS_CACHE_BYTES) {
+    const k = uzTtsCache.keys().next().value;
+    const v = uzTtsCache.get(k);
+    uzTtsCache.delete(k);
+    uzTtsCacheBytes -= v.b.length;
+  }
+}
 
 function uzTtsReady() {
   return UZTTS_ENABLED;
@@ -512,11 +547,27 @@ async function uzTtsDispatchPool() {
   }
 }
 
+async function uzTtsPoolActiveRun() {
+  if (!GH_DATA_TOKEN) return false;
+  const res = await fetch(`https://api.github.com/repos/${SEEDVC_GH_REPO}/actions/workflows/${UZTTS_GH_WORKFLOW}/runs?per_page=5`, {
+    headers: {
+      Authorization: `Bearer ${GH_DATA_TOKEN}`,
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'uz-voice-bot',
+    },
+  });
+  if (!res.ok) return false;
+  const d = await res.json().catch(() => null);
+  const runs = d && Array.isArray(d.workflow_runs) ? d.workflow_runs : [];
+  return runs.some((r) => ['queued', 'in_progress', 'waiting', 'requested', 'pending'].includes(r.status));
+}
+
 async function uzTtsEnsurePool() {
   if (uzTtsPoolSeen > Date.now() - UZTTS_POOL_FRESH_MS) return;
   if (Date.now() - uzTtsPoolDispatchAt < 30000) return;
   uzTtsPoolDispatchAt = Date.now();
   try {
+    if (await uzTtsPoolActiveRun()) return;
     await uzTtsDispatchPool();
     console.log('TTS pool ishga tushirildi');
   } catch (e) {
@@ -524,10 +575,10 @@ async function uzTtsEnsurePool() {
   }
 }
 
-function uzTtsRunJob({ text, refBuf, refName, builtin, onProgress }) {
+function uzTtsRunJob({ text, refBuf, refName, builtin, speed, format, cacheKey, onProgress }) {
   return new Promise((resolve, reject) => {
     const id = randomBytes(10).toString('hex');
-    const job = { id, text, refBuf: refBuf || null, refName: refName || 'ref.ogg', builtin: builtin || null, status: 'queued', progress: 0, created: Date.now(), onProgress: onProgress || null, resolve, reject };
+    const job = { id, text, refBuf: refBuf || null, refName: refName || 'ref.ogg', builtin: builtin || null, speed: Number(speed) || 1, format: format === 'mp3' ? 'mp3' : 'ogg', cacheKey: cacheKey || null, status: 'queued', progress: 0, created: Date.now(), onProgress: onProgress || null, resolve, reject };
     job.timer = setTimeout(() => {
       if (job.status === 'queued' || job.status === 'processing') {
         uzTtsJobs.delete(id);
@@ -557,8 +608,8 @@ async function uzTtsPoolHandleHttp(req, res, p) {
       return webJson(res, 200, {
         ok: true,
         job: job.builtin
-          ? { id: job.id, text: job.text, builtin: job.builtin, refName: job.refName }
-          : { id: job.id, text: job.text, ref: job.refBuf.toString('base64'), refName: job.refName },
+          ? { id: job.id, text: job.text, builtin: job.builtin, refName: job.refName, speed: job.speed, format: job.format }
+          : { id: job.id, text: job.text, ref: job.refBuf.toString('base64'), refName: job.refName, speed: job.speed, format: job.format },
       });
     }
     return webJson(res, 200, { ok: true, job: null });
@@ -579,9 +630,10 @@ async function uzTtsPoolHandleHttp(req, res, p) {
     if (!job) return webJson(res, 200, { ok: true, stale: true });
     uzTtsJobs.delete(job.id);
     clearTimeout(job.timer);
-    if (body.ok && body.wav) {
+    const audioB64 = body.ogg || body.mp3 || body.wav;
+    if (body.ok && audioB64) {
       if (job.onProgress) { try { job.onProgress(0.68); } catch { /* muhim emas */ } }
-      job.resolve(Buffer.from(String(body.wav), 'base64'));
+      job.resolve(Buffer.from(String(audioB64), 'base64'));
     } else {
       job.reject(Object.assign(new Error(String(body.error || 'tts xato').slice(0, 200)), { code: 'tts' }));
     }
@@ -626,12 +678,13 @@ async function uzTtsVoiceRef(uid, voiceOverride) {
   return genderRef(uid ? getSettings(uid).gender : 'male');
 }
 
-// WAV (24 kHz, mono) -> Telegram voice uchun OGG/Opus
-async function uzTtsWavToOgg(wavBuf, speed = 1) {
+// WAV (24 kHz, mono) -> Telegram voice (OGG/Opus) yoki Mini App (MP3)
+async function uzTtsWavToOgg(wavBuf, speed = 1, format = 'ogg') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'uztts-'));
   try {
+    const mp3 = format === 'mp3';
     const src = path.join(dir, 'in.wav');
-    const dst = path.join(dir, 'ovoz.ogg');
+    const dst = path.join(dir, mp3 ? 'ovoz.mp3' : 'ovoz.ogg');
     fs.writeFileSync(src, wavBuf);
     const args = ['-y', '-hide_banner', '-loglevel', 'error', '-i', src];
     const filters = [];
@@ -639,7 +692,11 @@ async function uzTtsWavToOgg(wavBuf, speed = 1) {
     // Balandlikni bir xil darajaga keltiramiz (-16 LUFS) — past/"shivirlab" eshitilmasin
     filters.push('highpass=f=70', 'loudnorm=I=-16:TP=-1.5:LRA=11');
     args.push('-af', filters.join(','));
-    args.push('-vn', '-ac', '1', '-ar', '48000', '-c:a', 'libopus', '-b:a', '64k', '-vbr', 'on', '-application', 'voip', dst);
+    if (mp3) {
+      args.push('-vn', '-ac', '1', '-ar', '44100', '-c:a', 'libmp3lame', '-b:a', '128k', dst);
+    } else {
+      args.push('-vn', '-ac', '1', '-ar', '48000', '-c:a', 'libopus', '-b:a', '64k', '-vbr', 'on', '-application', 'voip', dst);
+    }
     await ffRun(args, 120000);
     return fs.readFileSync(dst);
   } finally {
@@ -924,19 +981,37 @@ function isTtsKeyMessage(text) {
   return !!m && Object.prototype.hasOwnProperty.call(TTS_TAGS, m[1].toLowerCase());
 }
 
-async function textToSpeech(text, chatId, voiceOverride, settingsOverride, onProgress = null) {
+async function textToSpeech(text, chatId, voiceOverride, settingsOverride, onProgress = null, outFormat = 'ogg') {
   if (!uzTtsReady()) throw Object.assign(new Error('TTS tizimi o\'chirilgan'), { code: 'tts_off' });
   const baseSettings = chatId ? getSettings(chatId) : normalizeSettings({});
   const userSettings = { ...baseSettings, ...(settingsOverride || {}) };
   const speedOpt = SPEEDS.find((s) => s.id === userSettings.speed) || SPEEDS[1];
+  const fmt = outFormat === 'mp3' ? 'mp3' : 'ogg';
   const spoken = replaceTtsKeys(text);
   if (!String(spoken || '').replace(/\[[^\]]*\]/g, ' ').trim()) throw Object.assign(new Error('empty'), { code: 'empty' });
   const ref = await uzTtsVoiceRef(chatId, voiceOverride);
+  const voiceKey = ref.builtin ? 'b:' + ref.builtin : 'r:' + createHash('sha1').update(ref.buf || Buffer.alloc(0)).digest('hex');
+  const cacheKey = createHash('sha1').update(`${voiceKey}|${speedOpt.speed}|${fmt}|${spoken}`).digest('hex');
+  const cached = uzTtsCacheGet(cacheKey);
+  if (cached) {
+    if (onProgress) { try { onProgress(0.66); } catch { /* muhim emas */ } }
+    return cached;
+  }
   if (onProgress) { try { onProgress(0.02); } catch { /* muhim emas */ } }
   await uzTtsEnsurePool();
-  const wav = await uzTtsRunJob({ text: spoken, refBuf: ref.buf, refName: ref.name, builtin: ref.builtin, onProgress });
-  if (onProgress) { try { onProgress(0.72); } catch { /* muhim emas */ } }
-  return await uzTtsWavToOgg(wav, speedOpt.speed);
+  const out = await uzTtsRunJob({ text: spoken, refBuf: ref.buf, refName: ref.name, builtin: ref.builtin, speed: speedOpt.speed, format: fmt, cacheKey, onProgress });
+  const head = out.subarray(0, 4).toString('latin1');
+  const isAudio = head === 'OggS' || head.startsWith('ID3') || (out.length > 1 && out[0] === 0xff && (out[1] & 0xe0) === 0xe0);
+  let audio = out;
+  if (!isAudio) {
+    // Eski ishchi WAV qaytarsa, o'zimiz aylantiramiz
+    if (onProgress) { try { onProgress(0.72); } catch { /* muhim emas */ } }
+    audio = await uzTtsWavToOgg(out, speedOpt.speed, fmt);
+  } else if (onProgress) {
+    try { onProgress(0.7); } catch { /* muhim emas */ }
+  }
+  uzTtsCacheSet(cacheKey, audio);
+  return audio;
 }
 
 // ---------- Ovoz klonlash: namuna saqlanadi, TTS shu namunadan ovozni tiklaydi ----------
@@ -8043,6 +8118,7 @@ bot.on('message', async (msg) => {
   if (raw === BTN_TTS) {
     mode.set(chatId, 'tts');
     ttsAt.set(chatId, Date.now());
+    uzTtsEnsurePool().catch(() => {});
     await bot.sendMessage(
       chatId,
       `Matni yozing yoki kitob betini rasmga olib yuboring — ovozga aylantiraman. 🎤\n\n` +
@@ -9415,7 +9491,7 @@ async function webRunTtsJob(job, uid, p) {
     webJobUpdate(job, 8, 'generate');
     const audio = await textToSpeech(p.text, uid, p.voiceOverride, { speed: p.speed, character: p.character }, (frac) => {
       webJobUpdate(job, 8 + Math.round(Math.min(1, frac) * 50), 'generate');
-    });
+    }, 'mp3');
     webJobUpdate(job, 62, 'convert');
     // Telegram WebView'da ogg ba'zi qurilmalarda ijrolanmaydi: barcha qurilmada ishlashi uchun MP3 ga aylantiramiz
     let outBuf = audio;
@@ -10716,6 +10792,16 @@ async function ytStartupProbe() {
   }
 }
 setTimeout(() => { ytStartupProbe().catch(() => {}); }, 6000);
+
+// TTS pool ishchisini doim tayyor ushlaymiz: birinchi so'rov uzoq kutmasin
+if (UZTTS_ENABLED) {
+  const uzTtsWarm = () => {
+    if (uzTtsPoolSeen > Date.now() - UZTTS_POOL_FRESH_MS) return;
+    uzTtsEnsurePool().catch(() => {});
+  };
+  setTimeout(uzTtsWarm, 3000);
+  setInterval(uzTtsWarm, 60000);
+}
 
 pollLoop();
 // Proxy'larni fonda doim yangilab turamiz

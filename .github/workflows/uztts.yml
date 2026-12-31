@@ -108,6 +108,6 @@ jobs:
         env:
           BASE_URL: ${{ inputs.base_url }}
           POOL_KEY: ${{ inputs.pool_key }}
-          UZTTS_IDLE_EXIT_SEC: '900'
-          UZTTS_MAX_RUN_SEC: '20000'
+          UZTTS_IDLE_EXIT_SEC: '20700'
+          UZTTS_MAX_RUN_SEC: '21000'
         run: $PY uztts_pool.py
