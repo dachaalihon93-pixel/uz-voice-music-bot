@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""O'zbekcha TTS dvigateli: Chatterbox TTS (o'zbekcha LoRA fine-tune).
+"""O'zbekcha TTS dvigateli: Chatterbox TTS (tabiiy o'zbekcha nutq, bitta ovoz + klonlash).
 
-Model: UAzimov/Uzbek-tts-chatterbox (MIT, 111 soat ko'p ovozli o'zbek nutqi, LoRA)
+Model: Abduqayum/uzbek-tts-natural-speech-chatterbox (MIT, ~30 soat o'zbekcha audiokitob)
 Asos:  ResembleAI/chatterbox (MIT)
 Ovoz klonlash: har qanday o'zbekcha namuna (wav) asosida zero-shot klonlash.
 
@@ -21,17 +21,16 @@ BASE_DIR = os.path.join(CACHE, 'pretrained_models')
 UZ_DIR = os.path.join(CACHE, 'uzbek')
 
 TOOLKIT_REPO = 'https://github.com/gokhaneraslan/chatterbox-finetuning.git'
-UZ_REPO = 'https://huggingface.co/UAzimov/Uzbek-tts-chatterbox/resolve/main/'
+UZ_REPO = 'https://huggingface.co/Abduqayum/uzbek-tts-natural-speech-chatterbox/resolve/main/'
 CB_REPO = 'https://huggingface.co/ResembleAI/chatterbox/resolve/main/'
 
 FILES = {
     os.path.join(BASE_DIR, 've.safetensors'): CB_REPO + 've.safetensors',
     os.path.join(BASE_DIR, 's3gen.safetensors'): CB_REPO + 's3gen.safetensors',
-    os.path.join(BASE_DIR, 't3_cfg.safetensors'): CB_REPO + 't3_cfg.safetensors',
     os.path.join(BASE_DIR, 'conds.pt'): CB_REPO + 'conds.pt',
-    os.path.join(BASE_DIR, 'tokenizer.json'): CB_REPO + 'grapheme_mtl_merged_expanded_v1.json',
-    os.path.join(UZ_DIR, 'adapter_model.safetensors'): UZ_REPO + 'adapter_model.safetensors',
-    os.path.join(UZ_DIR, 'adapter_config.json'): UZ_REPO + 'adapter_config.json',
+    os.path.join(BASE_DIR, 'tokenizer.json'): UZ_REPO + 'tokenizer.json',
+    os.path.join(UZ_DIR, 't3_finetuned_merged.safetensors'): UZ_REPO + 't3_finetuned_merged.safetensors',
+    os.path.join(UZ_DIR, 'reference_voice.wav'): UZ_REPO + 'reference_voice.wav',
 }
 NEW_VOCAB_SIZE = 2454
 
@@ -89,14 +88,12 @@ def get_engine():
         sys.path.insert(0, TOOLKIT_DIR)
     import torch
     from safetensors.torch import load_file
-    from peft import PeftModel
     from src.chatterbox_.tts import ChatterboxTTS, Conditionals
     from src.chatterbox_.models.t3.t3 import T3
     from src.chatterbox_.models.t3.modules.t3_config import T3Config
     from src.chatterbox_.models.s3gen import S3Gen
     from src.chatterbox_.models.voice_encoder import VoiceEncoder
     from src.chatterbox_.models.tokenizers import EnTokenizer
-    from src.model import resize_and_load_t3_weights
 
     torch.set_num_threads(int(os.environ.get('UZTTS_THREADS') or max(1, (os.cpu_count() or 2))))
     t0 = time.time()
@@ -109,12 +106,13 @@ def get_engine():
     s3gen.load_state_dict(load_file(os.path.join(BASE_DIR, 's3gen.safetensors')), strict=False)
     s3gen.eval()
 
-    base_state = load_file(os.path.join(BASE_DIR, 't3_cfg.safetensors'))
-    if 'model' in base_state:
-        base_state = base_state['model'][0]
-    t3 = resize_and_load_t3_weights(T3(hp=T3Config.multilingual()), base_state)
-    del base_state
-    t3 = PeftModel.from_pretrained(t3, UZ_DIR, is_trainable=False)
+    # Birlashtirilgan (LoRA qo'shilgan) T3 og'irliklari: PEFT kerak emas
+    t3 = T3(hp=T3Config.multilingual())
+    state = load_file(os.path.join(UZ_DIR, 't3_finetuned_merged.safetensors'))
+    missing, _ = t3.load_state_dict(state, strict=False)
+    del state
+    if missing:
+        raise RuntimeError(f'TTS og\'irliklari to\'liq yuklanmadi: {missing[:5]}')
     t3.eval()
 
     tokenizer = EnTokenizer(os.path.join(BASE_DIR, 'tokenizer.json'))

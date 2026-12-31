@@ -40,7 +40,7 @@ jobs:
             .uztts-cache/toolkit
             .uztts-cache/pretrained_models
             .uztts-cache/uzbek
-          key: uztts-models-v2
+          key: uztts-models-v3
 
       - name: Cache Gapiring model
         uses: actions/cache@v4

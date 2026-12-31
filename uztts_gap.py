@@ -25,7 +25,9 @@ FILES = [
     'voices/f1.npy',
     'voices/m1.npy',
 ]
-_DEFAULT_MANNER = {'narrator': 'book'}
+# Qisqa gaplar suhbatdosh ovozda (tabiiy), uzun matnlar hikoyachi ovozida o'qiladi
+_LONG_TEXT_CHARS = 600
+_DEFAULT_MANNER = {'narrator': 'book', 'assistant': 'warm'}
 
 
 def log(*a):
@@ -94,13 +96,15 @@ def sanitize_text(text):
     return s
 
 
-def synthesize(text, gender='male', role='narrator', manner=None, seed=42, progress=None):
+def synthesize(text, gender='male', role=None, manner=None, seed=42, progress=None):
     """Matnni tayyor ovozda o'qiydi. Qaytadi: (float32 numpy array, 24000)."""
     import numpy as np
     clean = sanitize_text(text)
     if not clean:
         raise ValueError('empty_text')
     voice = 'f1' if str(gender).lower().startswith('f') else 'm1'
+    if not role:
+        role = 'narrator' if len(clean) > _LONG_TEXT_CHARS else 'assistant'
     gap = get_gap()
     manner = manner or _DEFAULT_MANNER.get(role, 'neutral')
     gap.voice_state(voice)
