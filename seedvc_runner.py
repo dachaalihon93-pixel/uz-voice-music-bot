@@ -22,7 +22,7 @@ BASE = os.environ.get('BASE_URL', '').rstrip('/')
 JOB = os.environ.get('JOB_ID', '')
 TOK = os.environ.get('JOB_TOKEN', '')
 MIX = os.environ.get('MIX', '1') == '1'
-STEPS = int(os.environ.get('STEPS') or '25')
+STEPS = int(os.environ.get('STEPS') or '16')
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(APP_DIR, 'seedvc_cover.py')
 

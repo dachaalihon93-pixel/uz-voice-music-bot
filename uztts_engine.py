@@ -96,6 +96,10 @@ def get_engine():
     from src.chatterbox_.models.tokenizers import EnTokenizer
 
     torch.set_num_threads(int(os.environ.get('UZTTS_THREADS') or max(1, (os.cpu_count() or 2))))
+    try:
+        torch.set_num_interop_threads(1)
+    except Exception:
+        pass
     t0 = time.time()
     log('Model yuklanmoqda...')
     ve = VoiceEncoder()
@@ -237,8 +241,9 @@ def synthesize(text, ref_wav, exaggeration=0.5, cfg_weight=0.5, repetition_penal
     ref_prep = prepare_ref_wav(ref_wav)
     ref_key = hashlib.sha1((ref_prep + f'|{os.path.getmtime(ref_prep)}|{exaggeration}').encode()).hexdigest()
     if ref_key not in _cond_cache:
+        if len(_cond_cache) >= 8:
+            _cond_cache.clear()
         engine.prepare_conditionals(ref_prep, exaggeration=exaggeration)
-        _cond_cache.clear()
         _cond_cache[ref_key] = True
     sr = engine.sr
     gap = np.zeros(int(0.15 * sr), dtype=np.float32)

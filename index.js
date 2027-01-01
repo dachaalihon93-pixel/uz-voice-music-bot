@@ -129,7 +129,7 @@ function coverTrialLeft(uid) {
 const SEEDVC_ENABLED = /^(1|true|yes)$/i.test(process.env.SEEDVC_ENABLE || '');
 const SEEDVC_PY = process.env.SEEDVC_PYTHON || 'python3';
 const SEEDVC_SCRIPT = path.join(__dirname, 'seedvc_cover.py');
-const SEEDVC_STEPS = Math.max(1, Math.min(100, Math.floor(Number(process.env.SEEDVC_STEPS) || 25)));
+const SEEDVC_STEPS = Math.max(1, Math.min(100, Math.floor(Number(process.env.SEEDVC_STEPS) || 16)));
 const SEEDVC_TIMEOUT_MS = Math.max(60000, Number(process.env.SEEDVC_TIMEOUT_SEC) || 3600) * 1000;
 // Masofaviy Seed-VC: Render 512 MB da model sig'magani uchun qo'shiq GitHub Actions
 // runnerida (bepul) qayta ishlanadi. Yoqish: SEEDVC_GH_ENABLE=1 muhit o'zgaruvchisi.
@@ -575,10 +575,10 @@ async function uzTtsEnsurePool() {
   }
 }
 
-function uzTtsRunJob({ text, refBuf, refName, builtin, speed, format, cacheKey, onProgress }) {
+function uzTtsRunJob({ text, refBuf, refName, builtin, speed, format, cacheKey, manner, exaggeration, onProgress }) {
   return new Promise((resolve, reject) => {
     const id = randomBytes(10).toString('hex');
-    const job = { id, text, refBuf: refBuf || null, refName: refName || 'ref.ogg', builtin: builtin || null, speed: Number(speed) || 1, format: format === 'mp3' ? 'mp3' : 'ogg', cacheKey: cacheKey || null, status: 'queued', progress: 0, created: Date.now(), onProgress: onProgress || null, resolve, reject };
+    const job = { id, text, refBuf: refBuf || null, refName: refName || 'ref.ogg', builtin: builtin || null, speed: Number(speed) || 1, format: format === 'mp3' ? 'mp3' : 'ogg', manner: manner || null, exaggeration: Number.isFinite(Number(exaggeration)) ? Number(exaggeration) : 0.5, cacheKey: cacheKey || null, status: 'queued', progress: 0, created: Date.now(), onProgress: onProgress || null, resolve, reject };
     job.timer = setTimeout(() => {
       if (job.status === 'queued' || job.status === 'processing') {
         uzTtsJobs.delete(id);
@@ -608,8 +608,8 @@ async function uzTtsPoolHandleHttp(req, res, p) {
       return webJson(res, 200, {
         ok: true,
         job: job.builtin
-          ? { id: job.id, text: job.text, builtin: job.builtin, refName: job.refName, speed: job.speed, format: job.format }
-          : { id: job.id, text: job.text, ref: job.refBuf.toString('base64'), refName: job.refName, speed: job.speed, format: job.format },
+          ? { id: job.id, text: job.text, builtin: job.builtin, refName: job.refName, speed: job.speed, format: job.format, manner: job.manner }
+          : { id: job.id, text: job.text, ref: job.refBuf.toString('base64'), refName: job.refName, speed: job.speed, format: job.format, exaggeration: job.exaggeration },
       });
     }
     return webJson(res, 200, { ok: true, job: null });
@@ -820,6 +820,16 @@ const CHARACTERS = [
   },
 ];
 
+// Harakter TTS dvigatelida qanday aks etadi: Gapiring uslubi va Chatterbox his-hayajoni
+const TTS_CHARACTER_STYLE = {
+  normal: { manner: 'warm', exaggeration: 0.5 },
+  soft: { manner: 'soothing', exaggeration: 0.35 },
+  kind: { manner: 'warm', exaggeration: 0.55 },
+  happy: { manner: 'cheerful', exaggeration: 0.65 },
+  sad: { manner: 'empathetic', exaggeration: 0.35 },
+  angry: { manner: 'serious', exaggeration: 0.7 },
+};
+
 const DEFAULTS = { speed: 'normal', gender: 'female', character: 'normal' };
 
 // Eski sozlamalardagi "voice"/"format" ni qayta "gender" ga o'giradi
@@ -989,9 +999,10 @@ async function textToSpeech(text, chatId, voiceOverride, settingsOverride, onPro
   const fmt = outFormat === 'mp3' ? 'mp3' : 'ogg';
   const spoken = replaceTtsKeys(text);
   if (!String(spoken || '').replace(/\[[^\]]*\]/g, ' ').trim()) throw Object.assign(new Error('empty'), { code: 'empty' });
+  const style = TTS_CHARACTER_STYLE[userSettings.character] || TTS_CHARACTER_STYLE.normal;
   const ref = await uzTtsVoiceRef(chatId, voiceOverride);
   const voiceKey = ref.builtin ? 'b:' + ref.builtin : 'r:' + createHash('sha1').update(ref.buf || Buffer.alloc(0)).digest('hex');
-  const cacheKey = createHash('sha1').update(`${voiceKey}|${speedOpt.speed}|${fmt}|${spoken}`).digest('hex');
+  const cacheKey = createHash('sha1').update(`${voiceKey}|${speedOpt.speed}|${fmt}|${userSettings.character || 'normal'}|${spoken}`).digest('hex');
   const cached = uzTtsCacheGet(cacheKey);
   if (cached) {
     if (onProgress) { try { onProgress(0.66); } catch { /* muhim emas */ } }
@@ -999,7 +1010,7 @@ async function textToSpeech(text, chatId, voiceOverride, settingsOverride, onPro
   }
   if (onProgress) { try { onProgress(0.02); } catch { /* muhim emas */ } }
   await uzTtsEnsurePool();
-  const out = await uzTtsRunJob({ text: spoken, refBuf: ref.buf, refName: ref.name, builtin: ref.builtin, speed: speedOpt.speed, format: fmt, cacheKey, onProgress });
+  const out = await uzTtsRunJob({ text: spoken, refBuf: ref.buf, refName: ref.name, builtin: ref.builtin, speed: speedOpt.speed, format: fmt, cacheKey, manner: style.manner, exaggeration: style.exaggeration, onProgress });
   const head = out.subarray(0, 4).toString('latin1');
   const isAudio = head === 'OggS' || head.startsWith('ID3') || (out.length > 1 && out[0] === 0xff && (out[1] & 0xe0) === 0xe0);
   let audio = out;

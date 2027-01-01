@@ -19,7 +19,7 @@ on:
       steps:
         description: Diffusion steps
         required: false
-        default: '25'
+        default: '16'
 
 jobs:
   cover:
@@ -35,8 +35,9 @@ jobs:
         with:
           path: |
             ~/.cache/pip
+            ~/.cache/torch
             ~/seedvc-models
-          key: seedvc-models-v1
+          key: seedvc-models-v2
       - name: Install ffmpeg
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
       - name: Install Python deps

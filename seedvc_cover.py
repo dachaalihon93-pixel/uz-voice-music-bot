@@ -21,7 +21,7 @@ Rejimlar:
 
 Muhit o'zgaruvchilari:
   SEEDVC_HOME     modellar papkasi (default: ./seedvc-models yoki /tmp/seedvc-models)
-  SEEDVC_STEPS    diffusion qadamlari (default 25; kam = tez)
+  SEEDVC_STEPS    diffusion qadamlari (default 16; kam = tez)
   SEEDVC_LOWMEM   1 = har bir bosqich alohida jarayonda (xotira kam, sekinroq)
   SEEDVC_MAX_SEQ  transformer ketma-ketlik chegarasi (default 3072)
   SEEDVC_THREADS  CPU oqimlari soni
@@ -55,6 +55,34 @@ def _mem_mb():
             return int(f.read().split()[1]) * 4096 // 1048576
     except Exception:
         return 0
+
+
+def _norm_wave(x, target_rms=0.1):
+    """Ovoz balandligini bir xil darajaga keltiradi (cho'kib ketmasin, qirqilmasin)."""
+    import numpy as np
+    x = np.asarray(x, dtype=np.float32)
+    rms = float(np.sqrt((x ** 2).mean())) if x.size else 0.0
+    peak = float(np.max(np.abs(x))) if x.size else 0.0
+    if rms > 1e-5:
+        gain = min(target_rms / rms, (0.95 / peak) if peak > 0 else 1e9)
+        x = x * gain
+    return x
+
+
+def _trim_silence(x, sr):
+    """Bosh va oxirdagi sukunatni olib tashlaydi."""
+    import numpy as np
+    win = int(0.02 * sr)
+    n = len(x) // win
+    if n > 2:
+        e = np.sqrt((x[: n * win].reshape(n, win) ** 2).mean(axis=1))
+        thr = max(0.004, float(e.max()) * 0.04)
+        idx = np.where(e > thr)[0]
+        if len(idx):
+            a = max(0, int(idx[0]) - 2) * win
+            b = min(len(x), (int(idx[-1]) + 3) * win)
+            x = x[a:b]
+    return x
 
 
 def _trim():
@@ -356,9 +384,12 @@ class SeedVC:
         os.environ['HF_HOME'] = HF_CACHE
         os.environ['HF_HUB_OFFLINE'] = '1'
         ensure_models()
-        threads = int(os.environ.get('SEEDVC_THREADS') or 0)
-        if threads > 0:
-            torch.set_num_threads(threads)
+        threads = int(os.environ.get('SEEDVC_THREADS') or max(1, os.cpu_count() or 4))
+        torch.set_num_threads(threads)
+        try:
+            torch.set_num_interop_threads(1)
+        except Exception:
+            pass
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
         if not self.parts:
             import yaml
@@ -515,6 +546,8 @@ class SeedVC:
         with torch.no_grad():
             src = librosa.load(vocal_path, sr=sr, mono=True)[0]
             ref = librosa.load(target_path, sr=sr, mono=True)[0]
+            src = _norm_wave(src)
+            ref = _norm_wave(_trim_silence(ref, sr))
             src_t = torch.tensor(src).unsqueeze(0).float().to(self.device)
             ref_t = torch.tensor(ref[:sr * 25]).unsqueeze(0).float().to(self.device)
             conv16 = torchaudio.functional.resample(src_t, sr, 16000)
@@ -793,7 +826,7 @@ def worker_loop():
                     req['input'], req['target'], req['out_base'],
                     mix=bool(req.get('mix', True)),
                     vocal_only_input=bool(req.get('vocal_only', False)),
-                    steps=int(req.get('steps') or os.environ.get('SEEDVC_STEPS') or 25),
+                    steps=int(req.get('steps') or os.environ.get('SEEDVC_STEPS') or 16),
                 )
                 emit({'id': rid, 'ok': True, 'voice': res['voice'], 'mix': res['mix'],
                       'duration': res['duration'], 'seconds': round(time.time() - t0, 1)})
@@ -817,7 +850,7 @@ def main():
     ap.add_argument('--output')
     ap.add_argument('--mix', action='store_true')
     ap.add_argument('--vocal-only', action='store_true')
-    ap.add_argument('--steps', type=int, default=int(os.environ.get('SEEDVC_STEPS') or 25))
+    ap.add_argument('--steps', type=int, default=int(os.environ.get('SEEDVC_STEPS') or 16))
     a = ap.parse_args()
     if a.separate_vocals:
         track, out_dir = a.separate_vocals

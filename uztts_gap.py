@@ -28,6 +28,13 @@ FILES = [
 # Qisqa gaplar suhbatdosh ovozda (tabiiy), uzun matnlar hikoyachi ovozida o'qiladi
 _LONG_TEXT_CHARS = 600
 _DEFAULT_MANNER = {'narrator': 'book', 'assistant': 'warm'}
+_ROLE_MANNERS = {
+    'operator': ('neutral', 'warm', 'cheerful', 'empathetic', 'calm', 'dictation', 'persuasive', 'brisk', 'serious'),
+    'assistant': ('neutral', 'warm', 'cheerful', 'empathetic', 'calm', 'dictation', 'soothing', 'serious'),
+    'assistant_formal': ('neutral', 'warm', 'cheerful', 'empathetic', 'calm', 'dictation', 'soothing', 'serious'),
+    'narrator': ('book', 'article', 'news', 'tale'),
+    'emotional': ('angry', 'upset', 'irritated', 'worried', 'tired', 'sceptical', 'confused', 'hurried', 'joking', 'grateful', 'curious', 'friendly', 'calm', 'elderly'),
+}
 
 
 def log(*a):
@@ -69,7 +76,7 @@ def get_gap(threads=None):
     if runtime not in sys.path:
         sys.path.insert(0, runtime)
     from pocket_onnx import PocketONNX
-    n = threads or int(os.environ.get('UZTTS_GAP_THREADS') or max(1, min(4, os.cpu_count() or 2)))
+    n = threads or int(os.environ.get('UZTTS_GAP_THREADS') or max(1, os.cpu_count() or 2))
     t0 = time.time()
     _gap = PocketONNX(GAP_DIR, threads=n, suffix='_int8', normalize='literary')
     log(f'Gapiring tayyor ({time.time() - t0:.1f}s, {n} thread)')
@@ -106,6 +113,8 @@ def synthesize(text, gender='male', role=None, manner=None, seed=42, progress=No
     if not role:
         role = 'narrator' if len(clean) > _LONG_TEXT_CHARS else 'assistant'
     gap = get_gap()
+    if manner and manner not in _ROLE_MANNERS.get(role, ()):
+        manner = None
     manner = manner or _DEFAULT_MANNER.get(role, 'neutral')
     gap.voice_state(voice)
     if progress:

@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -80,7 +81,20 @@ def main():
         except Exception:
             pass
         return 1
-    cb_ready = False
+    cb_state = {'ready': False, 'loading': False, 'failAt': 0}
+
+    def _load_cb():
+        try:
+            uztts_engine.ensure_models()
+            uztts_engine.get_engine()
+            cb_state['ready'] = True
+            log('Chatterbox tayyor (klon uchun)')
+        except Exception as e:
+            cb_state['failAt'] = time.time()
+            log('Chatterbox yuklanmadi:', repr(e)[:300])
+        finally:
+            cb_state['loading'] = False
+
     log(f'Gapiring tayyor ({time.time() - t0:.0f}s), navbat kutilmoqda...')
 
     last_work = time.time()
@@ -106,6 +120,12 @@ def main():
             continue
         job = res.get('job') if isinstance(res, dict) else None
         if not job:
+            # Bo'sh vaqtda klonlash modelini oldindan yuklab qo'yamiz (birinchi klon tez bo'lsin)
+            if (not cb_state['ready'] and not cb_state['loading'] and time.time() - last_work > 30
+                    and time.time() - cb_state['failAt'] > 120):
+                cb_state['loading'] = True
+                log('Chatterbox oldindan yuklanmoqda...')
+                threading.Thread(target=_load_cb, daemon=True).start()
             time.sleep(POLL_INTERVAL)
             continue
         last_work = time.time()
@@ -128,13 +148,19 @@ def main():
                         pass
 
             if builtin:
-                audio, sr = uztts_gap.synthesize(text, builtin, progress=progress)
+                manner = job.get('manner') or None
+                audio, sr = uztts_gap.synthesize(text, builtin, manner=manner, progress=progress)
             else:
-                if not cb_ready:
-                    log('Chatterbox yuklanmoqda (klon uchun)...')
-                    uztts_engine.ensure_models()
-                    uztts_engine.get_engine()
-                    cb_ready = True
+                if not cb_state['ready']:
+                    if cb_state['loading']:
+                        log('Chatterbox yuklanishi kutilmoqda...')
+                        while cb_state['loading']:
+                            time.sleep(0.5)
+                    if not cb_state['ready']:
+                        log('Chatterbox yuklanmoqda (klon uchun)...')
+                        uztts_engine.ensure_models()
+                        uztts_engine.get_engine()
+                        cb_state['ready'] = True
                 ref_raw = os.path.join(work, 'ref_src')
                 with open(ref_raw, 'wb') as f:
                     f.write(base64.b64decode(job.get('ref') or ''))
