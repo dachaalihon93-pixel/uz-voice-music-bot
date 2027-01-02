@@ -9157,12 +9157,12 @@ function webServeFile(req, res, token) {
   res.end(f.buf);
 }
 
-async function webServeStatic(res, file, mime) {
+async function webServeStatic(res, file, mime, cache) {
   try {
     const buf = await fs.promises.readFile(path.join(WEBAPP_DIR, file));
     res.writeHead(200, {
       'content-type': mime,
-      'cache-control': 'no-cache',
+      'cache-control': cache || 'no-cache',
       'x-content-type-options': 'nosniff',
       'content-length': buf.length,
     });
@@ -10727,6 +10727,24 @@ async function webHandleRequest(req, res) {
     }
     if (p.startsWith('/api/app/')) {
       await webHandleApi(req, res, url);
+      return;
+    }
+    if (p.startsWith('/app/vendor/')) {
+      const rel = p.slice('/app/vendor/'.length);
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.writeHead(405, { 'content-type': 'text/plain' });
+        res.end('method');
+        return;
+      }
+      if (!/^[A-Za-z0-9_\-./]+$/.test(rel) || rel.indexOf('..') !== -1) {
+        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('Sahifa topilmadi');
+        return;
+      }
+      let vMime = 'application/octet-stream';
+      if (rel.endsWith('.js') || rel.endsWith('.mjs')) vMime = 'application/javascript; charset=utf-8';
+      else if (rel.endsWith('.wasm')) vMime = 'application/wasm';
+      await webServeStatic(res, 'vendor/' + rel, vMime, 'public, max-age=604800');
       return;
     }
     const st = WEB_STATIC[p];

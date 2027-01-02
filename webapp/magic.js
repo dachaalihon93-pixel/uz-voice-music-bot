@@ -6,9 +6,17 @@
   'use strict';
 
   const VISION_VER = '0.10.14';
-  const VISION_BUNDLE = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VISION_VER}/vision_bundle.mjs`;
-  const VISION_WASM = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VISION_VER}/wasm`;
-  const HAND_MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+  // Avval o'z serverimizdagi fayllar, ishlamasa CDN
+  const LOCAL = {
+    bundle: '/app/vendor/vision_bundle.mjs',
+    wasm: '/app/vendor/wasm',
+    model: '/app/vendor/hand_landmarker.task',
+  };
+  const CDN = {
+    bundle: `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VISION_VER}/vision_bundle.mjs`,
+    wasm: `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VISION_VER}/wasm`,
+    model: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
+  };
 
   const PALETTE = ['#22d3ee', '#f0abfc', '#a78bfa', '#f472b6', '#fbbf24', '#4ade80', '#60a5fa', '#fb7185'];
   const HAND_CONNECTIONS = [
@@ -118,33 +126,32 @@
   }
 
   // ---------- Model (MediaPipe HandLandmarker, ochiq manba) ----------
+  async function createHands(src) {
+    const vision = await import(src.bundle);
+    const fileset = await vision.FilesetResolver.forVisionTasks(src.wasm);
+    const make = async (delegate) => vision.HandLandmarker.createFromOptions(fileset, {
+      runningMode: 'VIDEO',
+      numHands: 2,
+      minHandDetectionConfidence: 0.5,
+      minHandPresenceConfidence: 0.5,
+      minTrackingConfidence: 0.5,
+      baseOptions: { modelAssetPath: src.model, delegate },
+    });
+    try {
+      return { hands: await make('GPU') };
+    } catch (e) {
+      return { hands: await make('CPU') };
+    }
+  }
+
   function loadModels() {
     if (K.modelsPromise) return K.modelsPromise;
     K.modelsPromise = (async () => {
-      const vision = await import(VISION_BUNDLE);
-      const fileset = await vision.FilesetResolver.forVisionTasks(VISION_WASM);
-      const make = async (Ctor, opts) => {
-        try {
-          return await Ctor.createFromOptions(fileset, {
-            ...opts,
-            baseOptions: { ...opts.baseOptions, delegate: 'GPU' },
-          });
-        } catch (e) {
-          return await Ctor.createFromOptions(fileset, {
-            ...opts,
-            baseOptions: { ...opts.baseOptions, delegate: 'CPU' },
-          });
-        }
-      };
-      const hands = await make(vision.HandLandmarker, {
-        runningMode: 'VIDEO',
-        numHands: 2,
-        minHandDetectionConfidence: 0.5,
-        minHandPresenceConfidence: 0.5,
-        minTrackingConfidence: 0.5,
-        baseOptions: { modelAssetPath: HAND_MODEL },
-      });
-      return { hands };
+      try {
+        return await createHands(LOCAL);
+      } catch (e) {
+        return await createHands(CDN);
+      }
     })().catch((e) => {
       K.modelsPromise = null;
       throw e;
@@ -240,6 +247,7 @@
       }
 
       setStatus('Qo\'l aniqlash tayyorlanmoqda...');
+      showMsg("Qo'l aniqlash modeli yuklanmoqda...");
       let models;
       try {
         models = await modelP;
@@ -247,6 +255,7 @@
         throw Object.assign(new Error('model'), { name: 'ModelError' });
       }
       K.hands = models.hands;
+      hideMsg();
 
       resetAll();
       K.lastT = 0;
@@ -347,7 +356,7 @@
     let n = 0;
     for (const [tip, pip] of [[8, 6], [12, 10], [16, 14], [20, 18]]) {
       if (!pts[tip] || !pts[pip]) continue;
-      if (d(pts[tip], w) > d(pts[pip], w) * 1.08) n++;
+      if (d(pts[tip], w) > d(pts[pip], w) * 1.05) n++;
     }
     return n;
   }
@@ -406,11 +415,8 @@
           const palm = palmCenter(pts);
           if (!palm) continue;
           const sizePx = Math.hypot(pts[0].x - pts[9].x, pts[0].y - pts[9].y);
-          // MediaPipe handedness ko'zgu (selfie) tasvirga nisbatan hisoblanadi.
-          // Xom (aylantirilmagan) old kamera oqimida chap/o'ng belgilari teskarisi.
-          const cat = hres.handednesses && hres.handednesses[i] && hres.handednesses[i][0];
-          const label = cat ? cat.categoryName : '';
-          const side = label === 'Left' ? 'R' : label === 'Right' ? 'L' : (palm.x > W / 2 ? 'R' : 'L');
+          // Ekranda ko'zgu ko'rinish: odamning o'ng qo'li ekranning o'ng tomonida bo'ladi.
+          const side = palm.x > W / 2 ? 'R' : 'L';
           const rec = { pts, palm, scalePx: sizePx, fingers: countFingers(pts), seenAt: t };
           if (!found[side] || rec.scalePx > found[side].scalePx) found[side] = rec;
         }
@@ -426,6 +432,7 @@
     }
     const right = K.tr.right && t - K.tr.rightAt <= LOST_MS ? K.tr.right : null;
     const left = K.tr.left && t - K.tr.leftAt <= LOST_MS ? K.tr.left : null;
+
 
     // ---------- O'ng qo'l: shakl turi ----------
     if (right) {
@@ -503,8 +510,8 @@
     if (!right && !left) {
       status = "Qo'lingizni kameraga ko'rsating";
     } else if (!s) {
-      if (right) status = "O'ng qo'l: 2 barmoq — tayoqcha, 3 barmoq — uchburchak";
-      else status = "O'ng qo'lingizni ko'rsating";
+      if (right) status = "O'ng qo'lda hozir 2 barmoq qiling (aniqlandi: " + right.fingers + ")";
+      else status = "O'ng qo'lingizni ekranning o'ng tomonida ko'rsating";
     } else {
       const name = s.type === 'tri' ? 'neon uchburchak' : 'neon tayoqcha';
       let extra = '';
@@ -515,8 +522,14 @@
     setStatus(status);
 
     // ---------- Chizish ----------
-    if (right) drawHandSkeleton(ctx, right.pts, '#22d3ee');
-    if (left) drawHandSkeleton(ctx, left.pts, '#c084fc');
+    if (right) {
+      drawHandSkeleton(ctx, right.pts, '#22d3ee');
+      drawPalmPulse(ctx, right, '#22d3ee', t);
+    }
+    if (left) {
+      drawHandSkeleton(ctx, left.pts, '#c084fc');
+      drawPalmPulse(ctx, left, '#c084fc', t);
+    }
     if (s) drawShape(ctx, s, t);
     drawEffects(ctx, dt, t);
   }
@@ -713,6 +726,21 @@
       }
     }
 
+    ctx.restore();
+  }
+
+  function drawPalmPulse(ctx, hand, color, t) {
+    const r = Math.max(8, hand.scalePx * 0.28) + Math.sin(t * 0.008) * 3;
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.globalAlpha = 0.55;
+    ctx.strokeStyle = color;
+    ctx.shadowColor = color;
+    ctx.shadowBlur = 16;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(hand.palm.x, hand.palm.y, r, 0, Math.PI * 2);
+    ctx.stroke();
     ctx.restore();
   }
 
