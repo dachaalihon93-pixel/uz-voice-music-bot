@@ -212,8 +212,9 @@
     document.querySelectorAll('.tab').forEach((el) => el.classList.toggle('active', el.dataset.tab === tabKey));
     // Admin panel alohida panel: ochilganda foydalanuvchi tabbar yashiriladi
     document.body.classList.toggle('admin-mode', tab === 'admin');
-    // Magic Kam: boshqa bo'limga o'tilganda kamerani o'chirish
+    // Magic Kam: boshqa bo'limga o'tilganda kamerani o'chirish, shu bo'limga kirganda avtomatik yoqish
     if (tab !== 'magic' && window.MagicKam && window.MagicKam.stop) window.MagicKam.stop();
+    if (tab === 'magic' && window.MagicKam && window.MagicKam.start) window.MagicKam.start();
     window.scrollTo(0, 0);
     updateBackButton();
     if (tab === 'account' || tab === 'admin') loadMe().catch(() => {});
