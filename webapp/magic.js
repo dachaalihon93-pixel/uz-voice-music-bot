@@ -31,6 +31,7 @@
     lastT: 0,
     lastDetect: 0,
     lastVideoTime: -1,
+    lastPlayTry: 0,
     w: 0, h: 0, dpr: 1,
     faces: null,
     hands: null,
@@ -170,6 +171,51 @@
     }
   }
 
+  function playVideo(video) {
+    if (!video || !video.srcObject) return;
+    try {
+      const p = video.play();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch (e) {}
+  }
+
+  function attachStream(video, stream) {
+    // iOS/Android WebView uchun: muted va playsinline xossalarini majburiy qilamiz
+    video.muted = true;
+    video.defaultMuted = true;
+    video.playsInline = true;
+    video.setAttribute('muted', '');
+    video.setAttribute('playsinline', '');
+    video.setAttribute('webkit-playsinline', '');
+    video.autoplay = true;
+    video.srcObject = stream;
+    playVideo(video);
+    // Metadata tayyor bo'lishi bilan yana bir marta ijro etamiz
+    const onReady = () => playVideo(video);
+    video.addEventListener('loadedmetadata', onReady, { once: true });
+    video.addEventListener('canplay', onReady, { once: true });
+  }
+
+  async function openCamera() {
+    const md = navigator.mediaDevices;
+    if (!md || !md.getUserMedia) {
+      throw Object.assign(new Error('unsupported'), { name: 'NotSupportedError' });
+    }
+    try {
+      return await md.getUserMedia({
+        video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
+      });
+    } catch (e) {
+      // Ba'zi qurilmalar aniqlangan cheklovlarni qabul qilmaydi — oddiy rejimda qayta so'raymiz
+      const name = (e && e.name) || '';
+      if (name === 'OverconstrainedError' || name === 'ConstraintNotSatisfiedError' || name === 'TypeError') {
+        return await md.getUserMedia({ video: true, audio: false });
+      }
+      throw e;
+    }
+  }
+
   async function start() {
     if (K.running || K.starting) return;
     K.starting = true;
@@ -181,20 +227,22 @@
     const modelP = loadModels();
     modelP.catch(() => {});
     try {
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        throw Object.assign(new Error('unsupported'), { name: 'NotSupportedError' });
-      }
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
-        audio: false,
-      });
+      const stream = await openCamera();
       K.stream = stream;
 
       const video = $('magicVideo');
-      video.srcObject = stream;
-      try {
-        await video.play();
-      } catch (e) {}
+      attachStream(video, stream);
+
+      // Kamera uzilganda xabar beramiz
+      const tr0 = stream.getVideoTracks()[0];
+      if (tr0) {
+        tr0.addEventListener('ended', () => {
+          if (K.running || K.starting) {
+            stop();
+            showMsg("Kamera uzildi. Qayta ochish uchun tugmani bosing.");
+          }
+        });
+      }
 
       setStatus('Sehr tayyorlanmoqda...');
       let models;
@@ -210,6 +258,7 @@
       K.lastT = 0;
       K.lastDetect = 0;
       K.lastVideoTime = -1;
+      K.lastPlayTry = 0;
       K.w = 0;
       K.h = 0;
       K.running = true;
@@ -327,7 +376,13 @@
     ctx.clearRect(0, 0, W, H);
 
     const video = $('magicVideo');
-    if (!video || video.readyState < 2 || !video.videoWidth || !K.hands || !K.faces) return;
+    if (!video) return;
+    // Agar video avtomatik ijro etilmagan bo'lsa, vaqti-vaqti bilan qayta urinamiz
+    if (video.srcObject && video.paused && t - K.lastPlayTry > 400) {
+      K.lastPlayTry = t;
+      playVideo(video);
+    }
+    if (video.readyState < 2 || !video.videoWidth || !K.hands || !K.faces) return;
 
     const vw = video.videoWidth;
     const vh = video.videoHeight;
@@ -789,6 +844,15 @@
     }
     const stopBtn = $('magicStopBtn');
     if (stopBtn) stopBtn.addEventListener('click', () => stop());
+    // Video to'xtab qolsa, bosilganda qayta ijro etamiz (ba'zi WebView da avtoijro bloklanadi)
+    const video = $('magicVideo');
+    if (video) {
+      video.addEventListener('click', () => playVideo(video));
+      video.addEventListener('pause', () => {
+        if (K.running && video.srcObject && !video.ended) setTimeout(() => { if (K.running) playVideo(video); }, 150);
+      });
+      video.addEventListener('loadeddata', () => playVideo(video));
+    }
     window.addEventListener('pagehide', () => stop());
   }
 
