@@ -180,6 +180,7 @@
     cover: 'services',
     tts: 'services',
     pdf: 'services',
+    magic: 'services',
     admin: '',
   };
   function updateBackButton() {
@@ -198,7 +199,7 @@
       switchTab('account');
       return;
     }
-    if (['stems', 'cover', 'tts', 'pdf'].includes(S.tab)) {
+    if (['stems', 'cover', 'tts', 'pdf', 'magic'].includes(S.tab)) {
       switchTab('services');
       return;
     }
@@ -211,6 +212,8 @@
     document.querySelectorAll('.tab').forEach((el) => el.classList.toggle('active', el.dataset.tab === tabKey));
     // Admin panel alohida panel: ochilganda foydalanuvchi tabbar yashiriladi
     document.body.classList.toggle('admin-mode', tab === 'admin');
+    // Magic Kam: boshqa bo'limga o'tilganda kamerani o'chirish
+    if (tab !== 'magic' && window.MagicKam && window.MagicKam.stop) window.MagicKam.stop();
     window.scrollTo(0, 0);
     updateBackButton();
     if (tab === 'account' || tab === 'admin') loadMe().catch(() => {});

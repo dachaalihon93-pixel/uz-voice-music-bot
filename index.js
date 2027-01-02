@@ -10703,6 +10703,7 @@ const WEB_STATIC = {
   '/app/index.html': ['index.html', 'text/html; charset=utf-8'],
   '/app/app.css': ['app.css', 'text/css; charset=utf-8'],
   '/app/app.js': ['app.js', 'application/javascript; charset=utf-8'],
+  '/app/magic.js': ['magic.js', 'application/javascript; charset=utf-8'],
 };
 
 async function webHandleRequest(req, res) {

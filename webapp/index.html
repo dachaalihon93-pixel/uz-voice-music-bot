@@ -101,6 +101,17 @@
           </button>
         </div>
 
+        <div class="section-title">✨ Magic</div>
+        <div class="feature-grid">
+          <button class="feature" type="button" id="magicOpenBtn" data-goto="magic">
+            <div class="feature-icon fi-magic">
+              <svg viewBox="0 0 24 24"><path d="M12 3l1.8 4.7L18.5 9l-4.7 1.8L12 15.5l-1.8-4.7L5.5 9l4.7-1.3z"/><path d="M18 14l.9 2.3L21 17l-2.1.7L18 20l-.9-2.3L15 17l2.1-.7z"/></svg>
+            </div>
+            <div class="feature-name">Magic Kam</div>
+            <div class="feature-desc">Kamera bilan sehr: qo'lni ushlang — neon shakllar</div>
+          </button>
+        </div>
+
         <div class="section-title">📄 Hujjatlar</div>
         <div class="feature-grid">
           <button class="feature" type="button" data-goto="pdf">
@@ -358,6 +369,26 @@
         </div>
       </section>
 
+      <!-- MAGIC KAM -->
+      <section class="screen" id="screen-magic">
+        <div class="screen-head">
+          <button class="back-btn" type="button" data-goto="services">← Xizmatlar</button>
+          <div class="screen-kicker">✨ Magic Kam</div>
+          <h2>Sehrli kamera</h2>
+          <p>Kameraga ruxsat bering. Yuzingizni kameraga tuting va qo'lingizni ekrandagi yorug' doiraga qimirlatmasdan 5 soniya ushlab turing — neon sehrli shakllar paydo bo'ladi.</p>
+        </div>
+
+        <div class="magic-stage" id="magicStage">
+          <video id="magicVideo" playsinline muted autoplay></video>
+          <canvas id="magicCanvas"></canvas>
+          <button class="magic-close hidden" id="magicStopBtn" type="button" aria-label="Kamerani yopish">✕</button>
+          <div class="magic-msg" id="magicMsg">Kamera hali ochilmagan. Sehrni boshlash uchun quyidagi tugmani bosing.</div>
+          <div class="magic-hud"><div class="magic-status" id="magicStatus">Kamera o'chirilgan</div></div>
+        </div>
+
+        <button class="btn btn-primary btn-block" id="magicRetryBtn" type="button">📷 Kamerani ochish</button>
+      </section>
+
       <!-- PDF -->
       <section class="screen" id="screen-pdf">
         <div class="screen-head">
@@ -536,5 +567,6 @@
 
   <div id="toast" class="toast"></div>
   <script src="/app/app.js"></script>
+  <script src="/app/magic.js"></script>
 </body>
 </html>
